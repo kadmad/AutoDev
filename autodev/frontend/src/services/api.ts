@@ -67,6 +67,14 @@ export interface User {
   created_at: string
 }
 
+export interface WorkspaceService {
+  name: string
+  repo?: string
+  command: string
+  port?: number | null
+  cwd?: string
+}
+
 export interface Project {
   id: string
   user_id: string
@@ -94,6 +102,7 @@ export interface Project {
   zoho_project_name?: string | null
   server_start_command?: string | null
   server_port?: number | null
+  workspace_services?: WorkspaceService[] | null
   human_intervention?: boolean
   import_open_tasks?: boolean
   auto_create_pr?: boolean
@@ -284,6 +293,8 @@ export const projectApi = {
   techStacks: () => api.get('/projects/tech-stacks'),
   previewWorkspace: (path: string) => api.post<WorkspacePreview>('/projects/workspace/preview', { path }),
   getWorkspace: (id: string) => api.get<WorkspacePreview>(`/projects/${id}/workspace`),
+  detectServices: (path: string) =>
+    api.post<{ services: WorkspaceService[]; warnings: string[] }>('/projects/workspace/detect-services', { path }),
 }
 
 export interface ImportOpenResult {

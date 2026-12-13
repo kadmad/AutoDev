@@ -9,7 +9,7 @@ from app.dependencies import get_current_user
 from app.models.user import User
 from app.models.project import Project
 from app.schemas.project import ProjectCreate, ProjectUpdate, ProjectResponse, TECH_STACKS
-from app.services.workspace import scan_workspace
+from app.services.workspace import scan_workspace, parse_vscode_tasks
 from pydantic import BaseModel
 
 router = APIRouter()
@@ -47,6 +47,21 @@ async def preview_workspace(data: WorkspacePreviewRequest, current_user: User = 
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@router.post("/projects/workspace/detect-services")
+async def detect_workspace_services(data: WorkspacePreviewRequest, current_user: User = Depends(get_current_user)):
+    """Parse VS Code tasks.json near a workspace into multi-service start commands.
+
+    Ports are left null — fill them in the UI. Only used for workspace-based projects.
+    """
+    if not data.path or not data.path.strip():
+        raise HTTPException(status_code=400, detail="path is required")
+    try:
+        services, warnings = parse_vscode_tasks(data.path.strip())
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"services": services, "warnings": warnings}
+
+
 async def _validate_workspace(path: str | None) -> str | None:
     """Normalise + validate a workspace path (None/empty clears it). Raises 400 when unusable."""
     if not path or not path.strip():
@@ -75,6 +90,9 @@ async def create_project(
 ):
     project_data = data.model_dump()
     project_data["workspace_file"] = await _validate_workspace(project_data.get("workspace_file"))
+    # Multi-service starts are workspace-only
+    if not project_data.get("workspace_file"):
+        project_data["workspace_services"] = None
     project = Project(user_id=current_user.id, **project_data)
     db.add(project)
     await db.commit()
@@ -125,6 +143,10 @@ async def update_project(
         updates["workspace_file"] = await _validate_workspace(updates["workspace_file"])
     elif "workspace_file" in updates:
         del updates["workspace_file"]
+    # Multi-service starts are workspace-only
+    effective_ws = updates["workspace_file"] if "workspace_file" in updates else project.workspace_file
+    if not effective_ws:
+        updates["workspace_services"] = None
     for field, value in updates.items():
         setattr(project, field, value)
 

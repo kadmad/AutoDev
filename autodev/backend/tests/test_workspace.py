@@ -63,3 +63,58 @@ async def test_scan_and_worktrees(tmp_path, monkeypatch):
     assert not os.path.exists(staging)
     _, branches, _ = await ws.git(str(a), "branch", "--list", entries[0]["branch"])
     assert branches == ""
+
+
+def test_parse_vscode_tasks_compound(tmp_path):
+    api = tmp_path / "api"
+    web = tmp_path / "web"
+    api.mkdir(); web.mkdir()
+    wsf = tmp_path / "app.code-workspace"
+    wsf.write_text(json.dumps({"folders": [{"path": "api", "name": "api"}, {"path": "web", "name": "web"}]}))
+    vscode = tmp_path / ".vscode"
+    vscode.mkdir()
+    (vscode / "tasks.json").write_text(json.dumps({
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "Start all",
+                "dependsOn": ["API", "Web"],
+                "dependsOrder": "parallel",
+            },
+            {
+                "label": "API",
+                "type": "shell",
+                "command": "uvicorn app:app --reload",
+                "options": {"cwd": "${workspaceFolder:api}"},
+                "isBackground": True,
+            },
+            {
+                "label": "Web",
+                "type": "shell",
+                "command": "npm run dev",
+                "options": {"cwd": "${workspaceFolder:web}"},
+                "isBackground": True,
+            },
+            {
+                "label": "Build",
+                "type": "shell",
+                "command": "npm run build",
+            },
+        ],
+    }))
+    services, warnings = ws.parse_vscode_tasks(str(wsf))
+    assert not any("No .vscode" in w for w in warnings)
+    names = {s["name"] for s in services}
+    assert names == {"API", "Web"}
+    by = {s["name"]: s for s in services}
+    assert by["API"]["command"] == "uvicorn app:app --reload"
+    assert by["API"]["cwd"] == str(api.resolve())
+    assert by["Web"]["cwd"] == str(web.resolve())
+    assert by["API"]["port"] is None
+
+
+def test_map_services_to_worktree():
+    services = [{"name": "API", "repo": "api", "command": "x", "port": 8001, "cwd": "/src/api"}]
+    repos = [{"name": "api", "repo_path": "/src/api", "worktree_path": "/stage/api"}]
+    mapped = ws.map_services_to_worktree(services, repos, "/stage")
+    assert mapped[0]["cwd"] == "/stage/api"

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useNavigate, useParams, Link } from 'react-router-dom'
-import { projectApi, pipelineApi, githubAuthApi, zohoAuthApi, GitConfig, WorkspacePreview } from '../services/api'
+import { projectApi, pipelineApi, githubAuthApi, zohoAuthApi, GitConfig, WorkspacePreview, WorkspaceService } from '../services/api'
 import GuidanceNote from '../components/GuidanceNote'
 
 const FRONTEND_STACKS = ['react', 'next', 'vue', 'angular']
@@ -41,6 +41,9 @@ export default function ProjectForm() {
     import_open_tasks: false,
     auto_create_pr: false,
   })
+  const [workspaceServices, setWorkspaceServices] = useState<WorkspaceService[]>([])
+  const [svcDetecting, setSvcDetecting] = useState(false)
+  const [svcError, setSvcError] = useState('')
   const [dirMode, setDirMode] = useState<'dirs' | 'workspace'>('dirs')
   const [wsPreview, setWsPreview] = useState<WorkspacePreview | null>(null)
   const [wsLoading, setWsLoading] = useState(false)
@@ -106,6 +109,15 @@ export default function ProjectForm() {
           import_open_tasks: p.import_open_tasks === true,
           auto_create_pr: p.auto_create_pr === true,
         })
+        setWorkspaceServices(
+          (p.workspace_services || []).map((s) => ({
+            name: s.name || '',
+            repo: s.repo || '',
+            command: s.command || '',
+            port: s.port ?? null,
+            cwd: s.cwd || '',
+          })),
+        )
         setHadImportOn(p.import_open_tasks === true)
         if (p.zoho_portal_name && p.zoho_project_id) {
           setZohoUrl(`https://projects.zoho.com/portal/${p.zoho_portal_name}#zp/projects/${p.zoho_project_id}`)
@@ -166,6 +178,30 @@ export default function ProjectForm() {
     } finally { setWsLoading(false) }
   }
 
+  const handleDetectServices = async () => {
+    if (!form.workspace_file.trim()) return
+    setSvcDetecting(true); setSvcError('')
+    try {
+      const r = await projectApi.detectServices(form.workspace_file.trim())
+      const next = (r.data.services || []).map((s) => ({
+        name: s.name || '',
+        repo: s.repo || '',
+        command: s.command || '',
+        port: s.port ?? null,
+        cwd: s.cwd || '',
+      }))
+      setWorkspaceServices(next)
+      if (r.data.warnings?.length) setSvcError(r.data.warnings.join(' · '))
+      if (!next.length) setSvcError(r.data.warnings?.join(' · ') || 'No start/dev tasks found in tasks.json')
+    } catch (e: any) {
+      setSvcError(e.response?.data?.detail || 'Could not read VS Code tasks')
+    } finally { setSvcDetecting(false) }
+  }
+
+  const updateService = (i: number, patch: Partial<WorkspaceService>) => {
+    setWorkspaceServices((prev) => prev.map((s, j) => (j === i ? { ...s, ...patch } : s)))
+  }
+
   const handleSubmit = async () => {
     setLoading(true)
     setError('')
@@ -189,8 +225,19 @@ export default function ProjectForm() {
         zoho_portal_name: form.zoho_portal_name || null,
         zoho_project_id: form.zoho_project_id || null,
         zoho_project_name: form.zoho_project_name || null,
-        server_start_command: form.server_start_command || null,
+        server_start_command: dirMode === 'workspace' ? null : (form.server_start_command || null),
         server_port: form.server_port ? parseInt(form.server_port, 10) : null,
+        workspace_services: dirMode === 'workspace'
+          ? workspaceServices
+              .filter((s) => s.command.trim())
+              .map((s) => ({
+                name: s.name || s.repo || 'service',
+                repo: s.repo || undefined,
+                command: s.command.trim(),
+                port: s.port != null && String(s.port) !== '' ? Number(s.port) : null,
+                cwd: s.cwd || undefined,
+              }))
+          : null,
         human_intervention: form.human_intervention,
       }
       let projectId = id
@@ -451,8 +498,8 @@ export default function ProjectForm() {
             )}
             <p className="text-xs text-gray-400">
               The planner reads all repositories and names the ones that must change. Only those get an isolated branch,
-              and each repository that actually changed gets its own PR on its own remote. To run Playwright tests,
-              set the server command below to start from inside the repository, e.g. <code>cd my-service && npm start</code>.
+              and each repository that actually changed gets its own PR on its own remote. Configure multi-service starts
+              under Playwright Testing (from VS Code tasks.json).
             </p>
           </section>
         )}
@@ -862,31 +909,126 @@ export default function ProjectForm() {
             AutoDev will auto-generate Playwright end-to-end tests in a separate temp directory and run them against your server.
             Leave blank to skip test generation.
           </p>
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Server Start Command</label>
-            <input
-              className="w-full rounded-lg border px-3 py-2 text-sm font-mono"
-              value={form.server_start_command}
-              onChange={(e) => set('server_start_command', e.target.value)}
-              placeholder="python manage.py runserver"
-            />
-            <p className="mt-1 text-xs text-gray-400">
-              Command to start your app's server before running tests. The port below is appended automatically — don't include it here.
-            </p>
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Server Port</label>
-            <input
-              className="w-full rounded-lg border px-3 py-2 text-sm font-mono"
-              type="number"
-              value={form.server_port}
-              onChange={(e) => set('server_port', e.target.value)}
-              placeholder="8001"
-            />
-            <p className="mt-1 text-xs text-gray-400">
-              Port your server listens on. Playwright will wait for it before running tests.
-            </p>
-          </div>
+
+          {dirMode === 'workspace' ? (
+            <>
+              <GuidanceNote title="Multi-service starts (workspace only)">
+                <p>
+                  Detect start/dev tasks from <code>.vscode/tasks.json</code>, then set each service port.
+                  Ports are used as configured (not remapped) so services can call each other on localhost.
+                </p>
+              </GuidanceNote>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleDetectServices}
+                  disabled={!form.workspace_file.trim() || svcDetecting}
+                  className="rounded-lg border px-4 py-2 text-sm hover:bg-gray-50 disabled:opacity-50"
+                >
+                  {svcDetecting ? 'Detecting…' : 'Detect from VS Code tasks'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceServices((prev) => [...prev, { name: '', repo: '', command: '', port: null, cwd: '' }])}
+                  className="rounded-lg border px-4 py-2 text-sm hover:bg-gray-50"
+                >
+                  Add service
+                </button>
+              </div>
+              {svcError && <p className="text-sm text-amber-700">{svcError}</p>}
+              {workspaceServices.length > 0 && (
+                <div className="space-y-3">
+                  {workspaceServices.map((svc, i) => (
+                    <div key={i} className="rounded-lg border bg-gray-50 p-3 space-y-2">
+                      <div className="flex gap-2">
+                        <input
+                          className="flex-1 rounded border px-2 py-1.5 text-sm"
+                          placeholder="Name"
+                          value={svc.name}
+                          onChange={(e) => updateService(i, { name: e.target.value })}
+                        />
+                        <input
+                          className="w-28 rounded border px-2 py-1.5 text-sm font-mono"
+                          placeholder="Port"
+                          type="number"
+                          value={svc.port ?? ''}
+                          onChange={(e) => updateService(i, { port: e.target.value ? Number(e.target.value) : null })}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setWorkspaceServices((prev) => prev.filter((_, j) => j !== i))}
+                          className="text-red-400 hover:text-red-600 px-2 text-sm"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                      <input
+                        className="w-full rounded border px-2 py-1.5 text-sm font-mono"
+                        placeholder="npm run dev"
+                        value={svc.command}
+                        onChange={(e) => updateService(i, { command: e.target.value })}
+                      />
+                      <div className="flex gap-2">
+                        <input
+                          className="w-40 rounded border px-2 py-1.5 text-xs font-mono"
+                          placeholder="repo"
+                          value={svc.repo || ''}
+                          onChange={(e) => updateService(i, { repo: e.target.value })}
+                        />
+                        <input
+                          className="flex-1 rounded border px-2 py-1.5 text-xs font-mono"
+                          placeholder="cwd (optional)"
+                          value={svc.cwd || ''}
+                          onChange={(e) => updateService(i, { cwd: e.target.value })}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Primary app port (Playwright)</label>
+                <input
+                  className="w-full rounded-lg border px-3 py-2 text-sm font-mono"
+                  type="number"
+                  value={form.server_port}
+                  onChange={(e) => set('server_port', e.target.value)}
+                  placeholder="3000"
+                />
+                <p className="mt-1 text-xs text-gray-400">
+                  URL Playwright opens (usually your frontend). Defaults to the first service port if blank.
+                </p>
+              </div>
+            </>
+          ) : (
+            <>
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Server Start Command</label>
+                <input
+                  className="w-full rounded-lg border px-3 py-2 text-sm font-mono"
+                  value={form.server_start_command}
+                  onChange={(e) => set('server_start_command', e.target.value)}
+                  placeholder="python manage.py runserver"
+                />
+                <p className="mt-1 text-xs text-gray-400">
+                  Command to start your app's server before running tests. The port below is appended automatically — don't include it here.
+                </p>
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Server Port</label>
+                <input
+                  className="w-full rounded-lg border px-3 py-2 text-sm font-mono"
+                  type="number"
+                  value={form.server_port}
+                  onChange={(e) => set('server_port', e.target.value)}
+                  placeholder="8001"
+                />
+                <p className="mt-1 text-xs text-gray-400">
+                  Port your server listens on. Playwright will wait for it before running tests.
+                </p>
+              </div>
+            </>
+          )}
         </section>
 
         {/* PR Checklist */}

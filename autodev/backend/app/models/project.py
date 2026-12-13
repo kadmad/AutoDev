@@ -40,6 +40,8 @@ class Project(Base):
     zoho_project_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     server_start_command: Mapped[str | None] = mapped_column(Text, nullable=True)  # e.g. "uvicorn main:app --port 8001"
     server_port: Mapped[int | None] = mapped_column(nullable=True)  # port the server listens on
+    # Workspace-only: [{name, repo, command, port, cwd?}] — started together for Playwright/API tests
+    workspace_services: Mapped[list | None] = mapped_column(JSON, nullable=True)
     human_intervention: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     # True: right after the project is created, import the developer's open Zoho tasks (as 'imported',
     # never started automatically). False (manual): nothing is fetched; add tasks by URL or webhook.

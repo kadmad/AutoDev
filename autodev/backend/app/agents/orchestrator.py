@@ -49,20 +49,10 @@ def _raise_if_cancelled(run_id) -> None:
 
 
 async def cleanup_run_resources(run: PipelineRun, project: Project):
-    """Stop the run's test server and remove its git worktree (best effort, never raises)."""
+    """Stop the run's test server(s) and remove its git worktree (best effort, never raises)."""
     run_id = str(run.id)
     try:
-        if project.server_port and project.server_start_command:
-            await _kill_port(_get_run_port(run_id, project.server_port))
-        pid_file = f"/tmp/autodev-testpid-{run_id[:8]}"
-        try:
-            os.kill(int(open(pid_file).read().strip()), 9)
-        except Exception:
-            pass
-        try:
-            os.remove(pid_file)
-        except Exception:
-            pass
+        await _stop_test_servers(run_id, project)
         if run.workspace_repos and run.worktree_path:
             await wsvc.cleanup_workspace(run.workspace_repos, run.worktree_path)
         elif run.worktree_path:
@@ -782,8 +772,68 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
     # If a worktree was created during _do_development, use it so tests run
     # against THIS pipeline's isolated code — not the shared project directory.
     test_cwd_base = resolve_test_cwd(run, project)
+    ws_mode = _uses_workspace_services(project)
+    needs_server = bool(playwright_scenarios or api_scenarios or manual_scenarios)
+    servers_kept_alive = False
+    run_port: int | None = None
 
-    if playwright_scenarios and project.server_start_command and project.server_port:
+    # ── Workspace multi-service path (VS Code tasks / workspace_services only) ─
+    if ws_mode and needs_server:
+        keep_alive = bool(manual_scenarios)
+        run_port, started = await _start_workspace_test_services(
+            run_id, project, run, keep_alive=keep_alive,
+        )
+        if not run_port:
+            publish_log(run_id, "[Orchestrator] Workspace services have no primary port — set Server Port or a service port")
+        if playwright_scenarios and run_port:
+            try:
+                from app.agents.browser_test_agent import BrowserTestAgent
+                b_agent = BrowserTestAgent(run_id=run_id)
+                b_result = await b_agent.run(
+                    project_dir=test_cwd_base,
+                    port=run_port,
+                    task_title=run.zoho_task_title or "",
+                    task_description=run.zoho_task_description or "",
+                    scenarios=playwright_scenarios,
+                    db=None,
+                )
+                browser_output = b_result.output
+                per_scenario = _parse_per_scenario_results(browser_output or "", playwright_scenarios)
+                for s in playwright_scenarios:
+                    s['status'] = per_scenario.get(s['id'], 'failed' if not b_result.success else 'passed')
+                browser_status = "passed" if all(s['status'] == 'passed' for s in playwright_scenarios) else "failed"
+            except Exception as e:
+                publish_log(run_id, f"[Orchestrator] Browser tests error: {e}\n{traceback.format_exc()}")
+                browser_status = "error"
+                for s in playwright_scenarios:
+                    s['status'] = 'pending'
+        elif playwright_scenarios:
+            publish_log(run_id, "[Orchestrator] No primary port — playwright scenarios skipped")
+            browser_status = "skipped"
+        else:
+            publish_log(run_id, "[Orchestrator] No playwright scenarios — skipping browser tests")
+
+        if api_scenarios and run_port:
+            publish_log(run_id, f"[Orchestrator] Running {len(api_scenarios)} API test scenario(s) against workspace services…")
+            api_scenarios = await _run_api_tests(
+                run_id, project, api_scenarios,
+                run_port=run_port,
+                worktree_cwd=test_cwd_base if run.worktree_path else None,
+                skip_server_start=True,
+            )
+        elif api_scenarios:
+            publish_log(run_id, "[Orchestrator] API scenarios found but no primary port — marking skipped")
+            for s in api_scenarios:
+                s['status'] = 'skipped'
+
+        if keep_alive and started:
+            servers_kept_alive = True
+            publish_log(run_id, f"[Orchestrator] Workspace services kept alive for manual testing → http://localhost:{run_port}")
+        elif started and not keep_alive:
+            await _terminate_started_services(started, run_id)
+
+    # ── Standard single-server path (non-workspace projects) ──────────────────
+    elif playwright_scenarios and project.server_start_command and project.server_port:
         run_port = _get_run_port(run_id, project.server_port)
         await _kill_port(run_port)
         srv_cmd = _server_cmd_with_port(project.server_start_command, run_port)
@@ -821,7 +871,6 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
                 db=None,
             )
             browser_output = b_result.output
-            # Parse per-scenario results and update each playwright scenario's status
             per_scenario = _parse_per_scenario_results(browser_output or "", playwright_scenarios)
             for s in playwright_scenarios:
                 s['status'] = per_scenario.get(s['id'], 'failed' if not b_result.success else 'passed')
@@ -837,13 +886,12 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
             except Exception:
                 pass
             if manual_scenarios:
-                # Keep server alive so the user can do manual testing
                 try:
-                    pid_file = f"/tmp/autodev-testpid-{run_id[:8]}"
-                    with open(pid_file, "w") as pf:
+                    with open(_legacy_pid_file(run_id), "w") as pf:
                         pf.write(str(server_proc.pid))
                 except Exception:
                     pass
+                servers_kept_alive = True
                 publish_log(run_id, f"[Orchestrator] Server kept alive on port {run_port} for manual testing → http://localhost:{run_port}")
             else:
                 try:
@@ -857,21 +905,28 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
     else:
         publish_log(run_id, "[Orchestrator] No playwright scenarios — skipping browser tests")
 
-    # Run API tests (curl + MongoDB check)
-    if api_scenarios and project.server_start_command and project.server_port:
+    # Run API tests (standard single-server only — workspace handled above)
+    if not ws_mode and api_scenarios and project.server_start_command and project.server_port:
         publish_log(run_id, f"[Orchestrator] Running {len(api_scenarios)} API test scenario(s) with curl + MongoDB…")
         api_scenarios = await _run_api_tests(
             run_id, project, api_scenarios,
             run_port=_get_run_port(run_id, project.server_port),
             worktree_cwd=test_cwd_base if run.worktree_path else None,
         )
-    elif api_scenarios:
+    elif not ws_mode and api_scenarios:
         publish_log(run_id, "[Orchestrator] API test scenarios found but no server configured — marking as skipped")
         for s in api_scenarios:
             s['status'] = 'skipped'
 
-    # If there are manual scenarios but no playwright run started the server, start it now
-    if manual_scenarios and project.server_start_command and project.server_port and not playwright_scenarios:
+    # Manual-only: start standard single server if Playwright did not
+    if (
+        not ws_mode
+        and manual_scenarios
+        and project.server_start_command
+        and project.server_port
+        and not playwright_scenarios
+        and not servers_kept_alive
+    ):
         run_port = _get_run_port(run_id, project.server_port)
         await _kill_port(run_port)
         srv_cmd = _server_cmd_with_port(project.server_start_command, run_port)
@@ -889,12 +944,13 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
         else:
             publish_log(run_id, f"[Orchestrator] Server may not be ready on port {run_port} — check logs")
         try:
-            pid_file = f"/tmp/autodev-testpid-{run_id[:8]}"
-            with open(pid_file, "w") as pf:
+            with open(_legacy_pid_file(run_id), "w") as pf:
                 pf.write(str(manual_proc.pid))
         except Exception:
             pass
         manual_srv_log.close()
+
+    # Manual-only workspace: services already started above when needs_server
 
     # Combine: playwright first, then api, then manual
     scenarios = playwright_scenarios + api_scenarios + manual_scenarios
@@ -961,20 +1017,8 @@ async def _do_create_mr(db: AsyncSession, run: PipelineRun, project: Project):
         await finish_without_pr(db, run, project, "auto_create_pr is off on this project")
         return
 
-    # Kill any test server that was kept alive during manual testing
-    if project.server_port and project.server_start_command:
-        run_port = _get_run_port(run_id, project.server_port)
-        await _kill_port(run_port)
-        pid_file = f"/tmp/autodev-testpid-{run_id[:8]}"
-        try:
-            pid = int(open(pid_file).read().strip())
-            os.kill(pid, 9)
-        except Exception:
-            pass
-        try:
-            os.remove(pid_file)
-        except Exception:
-            pass
+    # Kill any test server(s) that were kept alive during manual testing
+    await _stop_test_servers(run_id, project)
 
     # Fetch the user's git config, preferring the provider set on the project
     preferred_provider = project.git_provider  # "github", "gitlab", or None
@@ -1641,6 +1685,181 @@ def _normalise_mongo_filter(raw: str) -> str | None:
     return None
 
 
+
+def _uses_workspace_services(project: Project) -> bool:
+    """Multi-service test starts are workspace-only (VS Code tasks / workspace_services)."""
+    return bool(getattr(project, "workspace_file", None) and getattr(project, "workspace_services", None))
+
+
+def _workspace_service_list(project: Project) -> list[dict]:
+    raw = getattr(project, "workspace_services", None) or []
+    return [s for s in raw if isinstance(s, dict) and (s.get("command") or "").strip()]
+
+
+def _primary_test_port(project: Project) -> int | None:
+    """Port Playwright/manual UI hit. Prefer project.server_port, else first service port."""
+    if project.server_port:
+        return int(project.server_port)
+    for s in _workspace_service_list(project):
+        if s.get("port"):
+            try:
+                return int(s["port"])
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _pids_file(run_id: str) -> str:
+    return f"/tmp/autodev-testpids-{run_id[:8]}.json"
+
+
+def _legacy_pid_file(run_id: str) -> str:
+    return f"/tmp/autodev-testpid-{run_id[:8]}"
+
+
+async def _stop_test_servers(run_id: str, project: Project):
+    """Kill test server process(es) for a run — workspace multi-service or single server."""
+    # Prefer recorded pids + ports
+    pids_path = _pids_file(run_id)
+    try:
+        data = json.loads(open(pids_path).read())
+        for entry in data if isinstance(data, list) else []:
+            port = entry.get("port")
+            if port:
+                await _kill_port(int(port))
+            pid = entry.get("pid")
+            if pid:
+                try:
+                    os.kill(int(pid), 9)
+                except Exception:
+                    pass
+        os.remove(pids_path)
+    except Exception:
+        pass
+
+    legacy = _legacy_pid_file(run_id)
+    try:
+        os.kill(int(open(legacy).read().strip()), 9)
+    except Exception:
+        pass
+    try:
+        os.remove(legacy)
+    except Exception:
+        pass
+
+    if _uses_workspace_services(project):
+        for s in _workspace_service_list(project):
+            if s.get("port"):
+                try:
+                    await _kill_port(int(s["port"]))
+                except (TypeError, ValueError):
+                    pass
+    elif project.server_port and project.server_start_command:
+        await _kill_port(_get_run_port(run_id, project.server_port))
+
+
+async def _start_workspace_test_services(
+    run_id: str,
+    project: Project,
+    run: PipelineRun,
+    *,
+    keep_alive: bool = False,
+) -> tuple[int | None, list]:
+    """Start every configured workspace service. Ports are used as configured (no remap)
+    so microservices can still talk to each other on localhost.
+
+    Returns (primary_port, list of {proc, port, name, log}).
+    """
+    services = wsvc.map_services_to_worktree(
+        _workspace_service_list(project),
+        run.workspace_repos,
+        run.worktree_path,
+    )
+    if not services:
+        publish_log(run_id, "[Orchestrator] workspace_services empty — nothing to start")
+        return None, []
+
+    await _stop_test_servers(run_id, project)
+
+    started = []
+    records = []
+    for svc in services:
+        cmd = (svc.get("command") or "").strip()
+        cwd = svc.get("cwd") or resolve_test_cwd(run, project)
+        name = svc.get("name") or svc.get("repo") or "service"
+        port = None
+        if svc.get("port") not in (None, "", 0, "0"):
+            try:
+                port = int(svc["port"])
+            except (TypeError, ValueError):
+                port = None
+        srv_cmd = _server_cmd_with_port(cmd, port) if port else cmd
+        if "manage.py runserver" in srv_cmd and "--noreload" not in srv_cmd:
+            srv_cmd += " --noreload"
+        if port:
+            await _kill_port(port)
+        publish_log(run_id, f"[Orchestrator] Starting service '{name}' port={port} cwd={cwd}: {srv_cmd}")
+        log_path = f"/tmp/autodev-srv-{run_id[:8]}-{len(started)}.log"
+        srv_log = open(log_path, "w")
+        proc = await asyncio.create_subprocess_shell(
+            srv_cmd, cwd=cwd, stdout=srv_log, stderr=srv_log,
+        )
+        started.append({"proc": proc, "port": port, "name": name, "log": srv_log, "log_path": log_path})
+        records.append({"pid": proc.pid, "port": port, "name": name})
+
+    # Wait for all ports that were declared
+    primary = _primary_test_port(project)
+    for entry in started:
+        port = entry["port"]
+        if not port:
+            continue
+        ready = await _wait_for_port(port, timeout=40)
+        if ready:
+            publish_log(run_id, f"[Orchestrator] Service '{entry['name']}' ready on port {port}")
+        else:
+            try:
+                entry["log"].flush()
+                tail = open(entry["log_path"]).read()[-600:]
+            except Exception:
+                tail = ""
+            publish_log(run_id, f"[Orchestrator] Service '{entry['name']}' did not come up on {port}. Log:\n{tail}")
+
+    if primary:
+        await asyncio.sleep(2)
+
+    if keep_alive:
+        try:
+            with open(_pids_file(run_id), "w") as f:
+                json.dump(records, f)
+            # legacy single-pid for older stop paths
+            if records:
+                with open(_legacy_pid_file(run_id), "w") as f:
+                    f.write(str(records[0]["pid"]))
+        except Exception:
+            pass
+        for entry in started:
+            try:
+                entry["log"].close()
+            except Exception:
+                pass
+    return primary, started
+
+
+async def _terminate_started_services(started: list, run_id: str):
+    for entry in started:
+        try:
+            entry["log"].close()
+        except Exception:
+            pass
+        try:
+            entry["proc"].terminate()
+        except ProcessLookupError:
+            pass
+        if entry.get("port"):
+            await _kill_port(int(entry["port"]))
+    publish_log(run_id, "[Orchestrator] Workspace test services stopped")
+
+
 # Ports that belong to AutoDev itself or to common local infrastructure. A per-run test-server port
 # is never allowed to land on one of these, and _kill_port() refuses to touch them.
 PROTECTED_PORTS = frozenset({22, 80, 443, 3000, 3306, 5173, 5432, 6379, 8000, 8080, 27017})
@@ -1744,7 +1963,7 @@ def _server_cmd_with_port(cmd: str, port: int) -> str:
     return f"{cmd} {port_str}"
 
 
-async def _run_api_tests(run_id: str, project, api_scenarios: list[dict], run_port: int | None = None, worktree_cwd: str | None = None) -> list[dict]:
+async def _run_api_tests(run_id: str, project, api_scenarios: list[dict], run_port: int | None = None, worktree_cwd: str | None = None, skip_server_start: bool = False) -> list[dict]:
     """
     For each API scenario: run curl against the running server, then verify
     the expected document exists in MongoDB using mongosh.
@@ -1752,31 +1971,37 @@ async def _run_api_tests(run_id: str, project, api_scenarios: list[dict], run_po
               Falls back to project.server_port if not provided.
     worktree_cwd: if set, start the server from the worktree directory instead of
                   project.backend_dir so tests run against isolated code.
+    skip_server_start: when True (workspace multi-service already up), only hit the port.
     """
     port = run_port if run_port is not None else project.server_port
     cwd = worktree_cwd or project.backend_dir or project.frontend_dir or project.monolithic_dir or '/tmp'
+    server_proc = None
+    api_srv_log = None
 
-    # Kill any stale process on the port, then start fresh
-    await _kill_port(port)
-    srv_cmd = _server_cmd_with_port(project.server_start_command, port)
-    if "manage.py runserver" in srv_cmd and "--noreload" not in srv_cmd:
-        srv_cmd += " --noreload"
-    publish_log(run_id, f"[APITest] Starting project server on port {port}: {srv_cmd}")
-    api_srv_log = open(f"/tmp/autodev-apisrv-{run_id[:8]}.log", "w")
-    server_proc = await asyncio.create_subprocess_shell(
-        srv_cmd,
-        cwd=cwd,
-        stdout=api_srv_log,
-        stderr=api_srv_log,
-    )
-    ready = await _wait_for_port(port, timeout=40)
-    if not ready:
-        api_srv_log.flush()
-        try:
-            last_lines = open(api_srv_log.name).read()[-800:]
-        except Exception:
-            last_lines = ""
-        publish_log(run_id, f"[APITest] Server did not come up on port {port} after 40s. Log tail:\n{last_lines}")
+    if not skip_server_start:
+        # Kill any stale process on the port, then start fresh
+        await _kill_port(port)
+        srv_cmd = _server_cmd_with_port(project.server_start_command, port)
+        if "manage.py runserver" in srv_cmd and "--noreload" not in srv_cmd:
+            srv_cmd += " --noreload"
+        publish_log(run_id, f"[APITest] Starting project server on port {port}: {srv_cmd}")
+        api_srv_log = open(f"/tmp/autodev-apisrv-{run_id[:8]}.log", "w")
+        server_proc = await asyncio.create_subprocess_shell(
+            srv_cmd,
+            cwd=cwd,
+            stdout=api_srv_log,
+            stderr=api_srv_log,
+        )
+        ready = await _wait_for_port(port, timeout=40)
+        if not ready:
+            api_srv_log.flush()
+            try:
+                last_lines = open(api_srv_log.name).read()[-800:]
+            except Exception:
+                last_lines = ""
+            publish_log(run_id, f"[APITest] Server did not come up on port {port} after 40s. Log tail:\n{last_lines}")
+    else:
+        publish_log(run_id, f"[APITest] Using already-running workspace services on port {port}")
 
     try:
         for scenario in api_scenarios:
@@ -1901,15 +2126,18 @@ async def _run_api_tests(run_id: str, project, api_scenarios: list[dict], run_po
             if s.get('status') == 'pending':
                 s['status'] = 'failed'
     finally:
-        try:
-            server_proc.terminate()
-        except ProcessLookupError:
-            pass
-        try:
-            api_srv_log.close()
-        except Exception:
-            pass
-        publish_log(run_id, '[APITest] Server stopped')
+        if not skip_server_start:
+            try:
+                if server_proc is not None:
+                    server_proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                if api_srv_log is not None:
+                    api_srv_log.close()
+            except Exception:
+                pass
+            publish_log(run_id, '[APITest] Server stopped')
 
     return api_scenarios
 

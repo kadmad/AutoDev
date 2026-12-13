@@ -437,3 +437,201 @@ async def reset_agent_commits(entry: dict) -> bool:
         rc, _, _ = await git(wt, "reset", "--mixed", base)
         return rc == 0
     return False
+
+
+# ── VS Code tasks → multi-service test starts ────────────────────────────────
+
+_FOLDER_VAR_RE = re.compile(r"\$\{workspaceFolder(?::([^}]+))?\}")
+
+
+def _expand_workspace_vars(text: str, folders_by_name: dict[str, str], default_folder: str) -> str:
+    def repl(m):
+        name = m.group(1)
+        if name:
+            return folders_by_name.get(name, folders_by_name.get(name.lower(), m.group(0)))
+        return default_folder
+    return _FOLDER_VAR_RE.sub(repl, text)
+
+
+def _workspace_folder_map(workspace_path: str) -> tuple[dict[str, str], str, list[str]]:
+    """name → absolute path, default folder, warnings."""
+    warnings: list[str] = []
+    path = os.path.realpath(os.path.expanduser(workspace_path))
+    folders_by_name: dict[str, str] = {}
+    default = path if os.path.isdir(path) else os.path.dirname(path)
+    try:
+        if os.path.isfile(path) and path.endswith((".code-workspace", ".code-workspace.json")) or path.endswith(".code-workspace"):
+            folders, w = parse_workspace_folders(path)
+            warnings.extend(w)
+            with open(path, encoding="utf-8") as f:
+                data = json.loads(strip_jsonc(f.read()))
+            entries = data.get("folders") or []
+            for i, entry in enumerate(entries):
+                if i >= len(folders):
+                    break
+                abs_p = folders[i]
+                name = None
+                if isinstance(entry, dict):
+                    name = entry.get("name")
+                if not name:
+                    name = os.path.basename(abs_p.rstrip("/"))
+                folders_by_name[name] = abs_p
+                folders_by_name[name.lower()] = abs_p
+            default = os.path.dirname(path)
+        elif os.path.isdir(path):
+            folders_by_name[os.path.basename(path)] = path
+            default = path
+    except ValueError as exc:
+        warnings.append(str(exc))
+    return folders_by_name, default, warnings
+
+
+def _tasks_json_paths(workspace_path: str, folders_by_name: dict[str, str]) -> list[str]:
+    path = os.path.realpath(os.path.expanduser(workspace_path))
+    candidates: list[str] = []
+    roots = set()
+    if os.path.isfile(path):
+        roots.add(os.path.dirname(path))
+    else:
+        roots.add(path)
+    roots.update(folders_by_name.values())
+    for root in roots:
+        candidates.append(os.path.join(root, ".vscode", "tasks.json"))
+    # unique preserve order
+    seen = set()
+    out = []
+    for c in candidates:
+        if c not in seen and os.path.isfile(c):
+            seen.add(c)
+            out.append(c)
+    return out
+
+
+def parse_vscode_tasks(workspace_path: str) -> tuple[list[dict], list[str]]:
+    """Discover start-like shell tasks from VS Code tasks.json near a workspace.
+
+    Returns (services, warnings) where each service is:
+      {name, repo, command, port, cwd}
+    `port` is None until the user fills it (tasks rarely declare ports).
+    Compound tasks are expanded via dependsOn (parallel leaf shell tasks).
+    """
+    folders_by_name, default_folder, warnings = _workspace_folder_map(workspace_path)
+    task_files = _tasks_json_paths(workspace_path, folders_by_name)
+    if not task_files:
+        warnings.append("No .vscode/tasks.json found next to the workspace or its folders")
+        return [], warnings
+
+    all_tasks: dict[str, dict] = {}  # label → task
+    for tf in task_files:
+        try:
+            with open(tf, encoding="utf-8") as f:
+                data = json.loads(strip_jsonc(f.read()))
+        except (OSError, json.JSONDecodeError) as exc:
+            warnings.append(f"Could not read {tf}: {exc}")
+            continue
+        for t in data.get("tasks") or []:
+            if isinstance(t, dict) and t.get("label"):
+                all_tasks[str(t["label"])] = {**t, "_file": tf}
+
+    def leaf_shell_tasks(label: str, seen: set[str]) -> list[dict]:
+        if label in seen:
+            return []
+        seen.add(label)
+        t = all_tasks.get(label)
+        if not t:
+            return []
+        deps = t.get("dependsOn")
+        if deps:
+            if isinstance(deps, str):
+                deps = [deps]
+            out = []
+            for d in deps:
+                out.extend(leaf_shell_tasks(str(d), seen))
+            return out
+        ttype = (t.get("type") or "shell").lower()
+        if ttype not in ("shell", "process"):
+            return []
+        cmd = t.get("command")
+        if not cmd:
+            args = t.get("args") or []
+            if ttype == "process" and args:
+                cmd = " ".join(str(a) for a in ([t.get("command")] if t.get("command") else []) + list(args))
+        if isinstance(cmd, list):
+            cmd = " ".join(str(x) for x in cmd)
+        if not cmd or not str(cmd).strip():
+            return []
+        return [t]
+
+    # Prefer compound / "start all" style labels; else every background/start-like shell task
+    start_labels = []
+    for label, t in all_tasks.items():
+        low = label.lower()
+        if t.get("dependsOn") and any(k in low for k in ("start", "dev", "serve", "up", "all", "run")):
+            start_labels.append(label)
+    if not start_labels:
+        for label, t in all_tasks.items():
+            low = label.lower()
+            if t.get("dependsOn"):
+                continue
+            if t.get("isBackground") or any(k in low for k in ("start", "dev", "serve", "watch", "run")):
+                start_labels.append(label)
+
+    leaves: list[dict] = []
+    seen_labels: set[str] = set()
+    for label in start_labels:
+        for t in leaf_shell_tasks(label, set()):
+            if t["label"] in seen_labels:
+                continue
+            seen_labels.add(t["label"])
+            leaves.append(t)
+
+    services: list[dict] = []
+    for t in leaves:
+        options = t.get("options") or {}
+        raw_cwd = options.get("cwd") or default_folder
+        cwd = _expand_workspace_vars(str(raw_cwd), folders_by_name, default_folder)
+        cwd = os.path.realpath(os.path.expanduser(cwd))
+        cmd = t.get("command")
+        if isinstance(cmd, list):
+            cmd = " ".join(str(x) for x in cmd)
+        args = t.get("args") or []
+        if args and t.get("type") == "process":
+            cmd = " ".join([str(cmd or ""), *[str(a) for a in args]]).strip()
+        elif args and isinstance(cmd, str) and t.get("type") in (None, "shell"):
+            # some tasks put flags in args
+            cmd = " ".join([cmd, *[str(a) for a in args]]).strip()
+        cmd = _expand_workspace_vars(str(cmd), folders_by_name, default_folder)
+        repo = os.path.basename(cwd.rstrip("/"))
+        for name, path in folders_by_name.items():
+            if os.path.realpath(path) == cwd:
+                repo = name
+                break
+        services.append({
+            "name": t["label"],
+            "repo": repo,
+            "command": cmd,
+            "port": None,
+            "cwd": cwd,
+        })
+
+    if not services:
+        warnings.append("Found tasks.json but no start/dev/serve shell tasks to run")
+    return services, warnings
+
+
+def map_services_to_worktree(services: list[dict], workspace_repos: list[dict] | None, staging: str | None) -> list[dict]:
+    """Rewrite service cwd into the run's worktree when that repo was checked out."""
+    if not workspace_repos or not staging:
+        return services
+    by_name = {e["name"]: e for e in workspace_repos}
+    by_path = {os.path.realpath(e["repo_path"]): e for e in workspace_repos}
+    out = []
+    for svc in services:
+        cwd = os.path.realpath(svc.get("cwd") or "")
+        entry = by_name.get(svc.get("repo")) or by_path.get(cwd)
+        mapped = dict(svc)
+        if entry:
+            mapped["cwd"] = entry["worktree_path"]
+            mapped["repo"] = entry["name"]
+        out.append(mapped)
+    return out

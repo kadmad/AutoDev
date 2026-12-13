@@ -65,6 +65,7 @@ _SCHEMA_PATCHES = [
     "ALTER TABLE merge_requests ADD COLUMN IF NOT EXISTS repo_type VARCHAR(20);",
     "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS claude_session_id VARCHAR(255);",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS workspace_file TEXT;",
+    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS workspace_services JSON;",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS import_open_tasks BOOLEAN NOT NULL DEFAULT false;",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS auto_create_pr BOOLEAN NOT NULL DEFAULT false;",
     "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS workspace_repos JSON;",

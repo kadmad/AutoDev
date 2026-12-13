@@ -31,6 +31,7 @@ class ProjectCreate(BaseModel):
     zoho_project_name: Optional[str] = None
     server_start_command: Optional[str] = None
     server_port: Optional[int] = None
+    workspace_services: Optional[list] = None
     human_intervention: Optional[bool] = True
     import_open_tasks: bool = False
     auto_create_pr: bool = False
@@ -62,6 +63,7 @@ class ProjectUpdate(BaseModel):
     zoho_project_name: Optional[str] = None
     server_start_command: Optional[str] = None
     server_port: Optional[int] = None
+    workspace_services: Optional[list] = None
     human_intervention: Optional[bool] = None
     import_open_tasks: Optional[bool] = None
     auto_create_pr: Optional[bool] = None
@@ -94,6 +96,7 @@ class ProjectResponse(BaseModel):
     zoho_project_name: Optional[str] = None
     server_start_command: Optional[str]
     server_port: Optional[int]
+    workspace_services: Optional[list] = None
     human_intervention: bool = True
     import_open_tasks: bool = False
     auto_create_pr: bool = False

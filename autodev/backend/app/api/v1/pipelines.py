@@ -36,7 +36,7 @@ router = APIRouter()
 # ── Manual test server management ─────────────────────────────────────────────
 # Tracks servers started on-demand for manual testing. Lives in the FastAPI
 # process; survives across requests within the same server session.
-_test_servers: dict[str, asyncio.subprocess.Process] = {}
+_test_servers: dict[str, list[asyncio.subprocess.Process]] = {}
 
 
 # ── Collection routes (no path param) — MUST come before /{run_id} routes ──
@@ -542,15 +542,19 @@ async def get_pipeline(
     resp = PipelineRunResponse.model_validate(run)
     resp.server_port = run.project.server_port if run.project else None
     # Compute the active test server URL when the pipeline is at the testing/test_review gate
-    if (
-        run.status in ("testing", "test_review")
-        and run.project
-        and run.project.server_port
-        and run.project.server_start_command
-    ):
-        from app.agents.orchestrator import _get_run_port
-        run_port = _get_run_port(str(run.id), run.project.server_port)
-        resp.test_server_url = f"http://localhost:{run_port}"
+    if run.status in ("testing", "test_review") and run.project:
+        from app.agents.orchestrator import (
+            _get_run_port, _uses_workspace_services, _primary_test_port,
+        )
+        if _uses_workspace_services(run.project):
+            primary = _primary_test_port(run.project)
+            if primary:
+                resp.server_port = primary
+                resp.test_server_url = f"http://localhost:{primary}"
+        elif run.project.server_port and run.project.server_start_command:
+            run_port = _get_run_port(str(run.id), run.project.server_port)
+            resp.server_port = run_port
+            resp.test_server_url = f"http://localhost:{run_port}"
     return resp
 
 
@@ -856,16 +860,27 @@ async def test_server_status(
     run = await _get_run_and_project(run_id, current_user, db)
     project = run.project
     key = str(run_id)
-    proc = _test_servers.get(key)
+    procs = _test_servers.get(key)
 
     running = False
-    if proc is not None:
-        running = proc.returncode is None  # None means still alive
+    if procs:
+        for proc in (procs if isinstance(procs, list) else [procs]):
+            if proc.returncode is None:
+                running = True
+                break
+
+    from app.agents.orchestrator import (
+        _get_run_port, _uses_workspace_services, _primary_test_port,
+    )
+    if _uses_workspace_services(project):
+        port = _primary_test_port(project)
+        if not port:
+            return {"running": running, "url": None, "configured": False}
+        return {"running": running, "url": f"http://localhost:{port}", "configured": True}
 
     if not project.server_port or not project.server_start_command:
         return {"running": running, "url": None, "configured": False}
 
-    from app.agents.orchestrator import _get_run_port
     port = _get_run_port(str(run.id), project.server_port)
     return {"running": running, "url": f"http://localhost:{port}", "configured": True}
 
@@ -878,26 +893,43 @@ async def start_test_server(
 ):
     run = await _get_run_and_project(run_id, current_user, db)
     project = run.project
+    key = str(run_id)
+
+    from app.agents.orchestrator import (
+        _get_run_port, _kill_port, _server_cmd_with_port,
+        _uses_workspace_services, _start_workspace_test_services, _primary_test_port,
+        _stop_test_servers, resolve_test_cwd,
+    )
+
+    # Stop existing server(s) for this run if any
+    existing = _test_servers.pop(key, None)
+    if existing:
+        for proc in (existing if isinstance(existing, list) else [existing]):
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+    await _stop_test_servers(str(run.id), project)
+
+    if _uses_workspace_services(project):
+        primary, started = await _start_workspace_test_services(
+            str(run.id), project, run, keep_alive=True,
+        )
+        if not primary:
+            raise HTTPException(
+                status_code=400,
+                detail="Workspace services need a Server Port (or a service port) for Playwright/manual tests",
+            )
+        _test_servers[key] = [e["proc"] for e in started]
+        return {"running": None, "url": f"http://localhost:{primary}", "starting": True}
 
     if not project.server_start_command or not project.server_port:
         raise HTTPException(status_code=400, detail="No server_start_command or server_port configured on project")
 
-    from app.agents.orchestrator import _get_run_port, _kill_port, _server_cmd_with_port, _wait_for_port
-
-    key = str(run_id)
-    # Stop existing server for this run if any
-    existing = _test_servers.pop(key, None)
-    if existing and existing.returncode is None:
-        try:
-            existing.terminate()
-        except Exception:
-            pass
-
     port = _get_run_port(str(run.id), project.server_port)
     await _kill_port(port)
 
-    # Determine working directory: worktree if it exists, else project dir
-    from app.agents.orchestrator import resolve_test_cwd
     cwd = resolve_test_cwd(run, project)
     if not cwd or cwd == "/tmp":
         raise HTTPException(status_code=400, detail="No project directory configured")
@@ -912,10 +944,9 @@ async def start_test_server(
         srv_cmd, cwd=cwd,
         stdout=srv_log, stderr=srv_log,
     )
-    _test_servers[key] = proc
+    _test_servers[key] = [proc]
     srv_log.close()
 
-    # Return immediately — frontend polls /status to detect when port is ready
     url = f"http://localhost:{port}"
     return {"running": None, "url": url, "starting": True}
 
@@ -930,17 +961,16 @@ async def stop_test_server(
     project = run.project
     key = str(run_id)
 
-    proc = _test_servers.pop(key, None)
-    if proc and proc.returncode is None:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
+    procs = _test_servers.pop(key, None)
+    if procs:
+        for proc in (procs if isinstance(procs, list) else [procs]):
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
 
-    # Also kill by port for safety
-    if project.server_port:
-        from app.agents.orchestrator import _get_run_port, _kill_port
-        port = _get_run_port(str(run.id), project.server_port)
-        await _kill_port(port)
+    from app.agents.orchestrator import _stop_test_servers
+    await _stop_test_servers(str(run.id), project)
 
     return {"running": False}
