@@ -88,6 +88,21 @@ async def approve_plan(
     await db.commit()
     await db.refresh(plan)
 
+    # Post plan to Zoho only after human approval (not while waiting on plan_review)
+    try:
+        from app.agents.orchestrator import _update_zoho, _fmt_plan_comment
+        project = (
+            await db.execute(select(Project).where(Project.id == run.project_id))
+        ).scalar_one_or_none()
+        if project and run.zoho_task_id:
+            await _update_zoho(
+                db, run, project, "plan_review",
+                comment=_fmt_plan_comment(plan.content or ""),
+            )
+    except Exception as exc:  # noqa: BLE001
+        # Don't block the pipeline if Zoho is down
+        print(f"[plans] Zoho plan comment after approve failed: {exc}", flush=True)
+
     publish_stage(str(run_id), "developing")
     await _enqueue_if_project_idle(db, run)  # re-enqueue rq job
 

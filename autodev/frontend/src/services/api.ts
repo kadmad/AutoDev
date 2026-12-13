@@ -105,6 +105,7 @@ export interface Project {
   workspace_services?: WorkspaceService[] | null
   human_intervention?: boolean
   import_open_tasks?: boolean
+  zoho_import_statuses?: string | null
   auto_create_pr?: boolean
   created_at: string
   updated_at: string
@@ -308,8 +309,12 @@ export const pipelineApi = {
   list: (archived = false) => api.get<PipelineRun[]>('/pipelines', { params: { archived } }),
   get: (runId: string) => api.get<PipelineRun>(`/pipelines/${runId}`),
   trigger: (data: object) => api.post<PipelineRun>('/pipelines/trigger', data),
-  importOpen: (projectId: string) =>
-    api.post<ImportOpenResult>('/pipelines/import-open', { project_id: projectId }, { timeout: 60_000 }),
+  importOpen: (projectId: string, statuses?: string | null) =>
+    api.post<ImportOpenResult>(
+      '/pipelines/import-open',
+      { project_id: projectId, statuses: statuses ?? null },
+      { timeout: 60_000 },
+    ),
   importUrl: (projectId: string, url: string) =>
     api.post<PipelineRun>('/pipelines/import-url', { project_id: projectId, url }),
   start: (runId: string) => api.post<PipelineRun>(`/pipelines/${runId}/start`),

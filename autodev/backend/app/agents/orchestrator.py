@@ -269,11 +269,13 @@ async def _do_planning(db: AsyncSession, run: PipelineRun, project: Project):
         await _transition(db, run, "developing")
         await db.commit()
         publish_stage(run_id, "developing")
+        # Zoho plan comment only after approval (auto-approve counts)
+        await _update_zoho(db, run, project, "plan_review", comment=_fmt_plan_comment(result.output))
     else:
+        # Human gate: do NOT post the plan to Zoho yet — wait until Approve
         await _transition(db, run, "plan_review")
         await db.commit()
         publish_stage(run_id, "plan_review")
-        await _update_zoho(db, run, project, "plan_review", comment=_fmt_plan_comment(result.output))
 
 
 async def _setup_feature_branch(project_dir: str, base_branch: str, branch_name: str, run_id: str):
@@ -1352,7 +1354,7 @@ async def _update_zoho(db: AsyncSession, run: PipelineRun, project: Project, sta
 def _fmt_plan_comment(plan_content: str) -> str:
     body = plan_content[:3000] + ("…\n[truncated]" if len(plan_content) > 3000 else "")
     return (
-        "📋 AutoDev generated an implementation plan — awaiting your approval.\n\n"
+        "📋 AutoDev plan approved — implementation will follow this plan.\n\n"
         + body
     )
 

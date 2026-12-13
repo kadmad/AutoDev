@@ -138,6 +138,7 @@ export default function Dashboard() {
   const [showImport, setShowImport] = useState(false)
   const [importProject, setImportProject] = useState('')
   const [importUrl, setImportUrl] = useState('')
+  const [importStatuses, setImportStatuses] = useState('')
   const [importBusy, setImportBusy] = useState<'url' | 'open' | null>(null)
   const [importMsg, setImportMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [actionLoading, setActionLoading] = useState<string | null>(null)
@@ -271,7 +272,15 @@ export default function Dashboard() {
   const detail = (e: unknown, fallback: string) =>
     (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail || fallback
 
-  const closeImport = () => { setShowImport(false); setImportUrl(''); setImportMsg(null) }
+  const closeImport = () => {
+    setShowImport(false); setImportUrl(''); setImportStatuses(''); setImportMsg(null)
+  }
+
+  const handleImportProjectChange = (projectId: string) => {
+    setImportProject(projectId)
+    const p = projects.find((x) => x.id === projectId)
+    setImportStatuses(p?.zoho_import_statuses || '')
+  }
 
   const handleImportUrl = async () => {
     setImportBusy('url'); setImportMsg(null)
@@ -287,10 +296,18 @@ export default function Dashboard() {
   const handleImportOpen = async () => {
     setImportBusy('open'); setImportMsg(null)
     try {
-      const { data } = await pipelineApi.importOpen(importProject)
+      const statuses = importStatuses.trim() || null
+      // Remember filter on the project so Auto-import / next Fetch reuse it
+      if (importProject) {
+        await projectApi.update(importProject, { zoho_import_statuses: statuses })
+        setProjects((prev) =>
+          prev.map((p) => (p.id === importProject ? { ...p, zoho_import_statuses: statuses } : p)),
+        )
+      }
+      const { data } = await pipelineApi.importOpen(importProject, statuses)
       setImportMsg({
         ok: true,
-        text: `Found ${data.found} open task(s): ${data.imported} imported, ${data.skipped_existing} already in AutoDev.`
+        text: `Found ${data.found} task(s): ${data.imported} imported, ${data.skipped_existing} already in AutoDev.`
           + (data.warnings.length ? ` ${data.warnings.join(' ')}` : ''),
       })
       await fetchData()
@@ -724,7 +741,7 @@ export default function Dashboard() {
             <select
               className="w-full rounded-lg border px-3 py-2 text-sm mb-4"
               value={importProject}
-              onChange={(e) => setImportProject(e.target.value)}
+              onChange={(e) => handleImportProjectChange(e.target.value)}
             >
               <option value="">Select project...</option>
               {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
@@ -747,13 +764,28 @@ export default function Dashboard() {
               </button>
             </div>
 
-            <div className="border-t pt-4">
+            <div className="border-t pt-4 space-y-3">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Statuses to fetch (optional)
+                </label>
+                <input
+                  className="w-full rounded-lg border px-3 py-2 text-sm"
+                  value={importStatuses}
+                  onChange={(e) => setImportStatuses(e.target.value)}
+                  placeholder="Open, In Progress"
+                  disabled={!importProject || importBusy !== null}
+                />
+                <p className="mt-1 text-xs text-gray-400">
+                  Comma-separated Zoho status names. Leave blank to fetch all non-closed tasks assigned to you.
+                </p>
+              </div>
               <button
                 onClick={handleImportOpen}
                 disabled={!importProject || importBusy !== null}
                 className="w-full rounded-lg border border-violet-300 px-4 py-2 text-sm text-violet-700 hover:bg-violet-50 disabled:opacity-50"
               >
-                {importBusy === 'open' ? 'Fetching…' : 'Fetch all my open tasks for this project'}
+                {importBusy === 'open' ? 'Fetching…' : 'Fetch my open tasks for this project'}
               </button>
             </div>
             {importMsg && (

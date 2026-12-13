@@ -1,6 +1,7 @@
 import pytest
 from app.services.zoho_service import (
     parse_task_url, task_is_open, task_assigned_to, normalize_task,
+    parse_status_filter, task_matches_statuses,
 )
 
 
@@ -39,3 +40,17 @@ def test_normalize():
     n = normalize_task({"id": 7, "id_string": "7", "key": "P-T1", "name": "Do it", "description": "d",
                         "status": {"name": "Open"}})
     assert n["task_id"] == "7" and n["task_number"] == "P-T1" and n["title"] == "Do it"
+
+
+def test_status_filter():
+    assert parse_status_filter(None) == []
+    assert parse_status_filter("") == []
+    assert parse_status_filter("  Open, In Progress , ") == ["Open", "In Progress"]
+    t_open = {"status": {"name": "Open", "type": "open"}}
+    t_ip = {"status": {"name": "In Progress", "type": "open"}}
+    t_to = {"status": {"name": "To Verify", "type": "open"}}
+    assert task_matches_statuses(t_open, []) is True  # blank filter = all
+    assert task_matches_statuses(t_open, ["Open", "In Progress"]) is True
+    assert task_matches_statuses(t_ip, ["open"]) is False  # exact name, case-insensitive
+    assert task_matches_statuses(t_ip, ["In Progress"]) is True
+    assert task_matches_statuses(t_to, ["Open", "In Progress"]) is False

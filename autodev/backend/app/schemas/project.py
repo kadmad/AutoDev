@@ -34,6 +34,8 @@ class ProjectCreate(BaseModel):
     workspace_services: Optional[list] = None
     human_intervention: Optional[bool] = True
     import_open_tasks: bool = False
+    zoho_import_statuses: Optional[str] = None
+    zoho_import_statuses: Optional[str] = None
     auto_create_pr: bool = False
 
 
@@ -66,6 +68,7 @@ class ProjectUpdate(BaseModel):
     workspace_services: Optional[list] = None
     human_intervention: Optional[bool] = None
     import_open_tasks: Optional[bool] = None
+    zoho_import_statuses: Optional[str] = None
     auto_create_pr: Optional[bool] = None
 
 

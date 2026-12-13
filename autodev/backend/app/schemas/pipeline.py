@@ -19,6 +19,8 @@ class ImportUrlRequest(BaseModel):
 
 class ImportOpenRequest(BaseModel):
     project_id: UUID
+    # Optional override; empty/null = use project.zoho_import_statuses (blank there = all non-closed)
+    statuses: Optional[str] = None
 
 
 class AgentRunResponse(BaseModel):

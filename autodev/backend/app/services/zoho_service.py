@@ -690,6 +690,30 @@ def task_assigned_to(task: dict, zoho_user_id: Optional[str], zoho_email: Option
     return False
 
 
+def task_status_name(task: dict) -> str:
+    status = task.get("status") or {}
+    if isinstance(status, dict):
+        return str(status.get("name") or status.get("type") or "").strip()
+    return str(status).strip()
+
+
+def parse_status_filter(raw: Optional[str]) -> list[str]:
+    """Comma-separated status names → normalised list. Empty / blank → [] (no filter)."""
+    if not raw or not str(raw).strip():
+        return []
+    return [p.strip() for p in str(raw).split(",") if p.strip()]
+
+
+def task_matches_statuses(task: dict, wanted: list[str]) -> bool:
+    """Case-insensitive match on Zoho status name. Empty wanted = allow all."""
+    if not wanted:
+        return True
+    name = task_status_name(task).lower()
+    if not name:
+        return False
+    return any(name == w.lower() for w in wanted)
+
+
 def task_is_open(task: dict) -> bool:
     status = task.get("status") or {}
     if isinstance(status, dict):
@@ -740,8 +764,14 @@ async def fetch_open_tasks(
     portal: Optional[str] = None,
     project_id: Optional[str] = None,
     max_pages: int = 5,
+    status_filter: Optional[str] = None,
 ) -> tuple[list[dict], list[str]]:
-    """Open tasks in a Zoho project that are assigned to the connected user.
+    """Zoho tasks assigned to the connected user as owner.
+
+    Same idea as the webhook's email ownership check: only *your* tasks.
+    - status_filter empty → all non-closed (Open, In Progress, …)
+    - status_filter set   → only those comma-separated status names (case-insensitive)
+    Unassigned / other owners are skipped.
 
     Returns (normalised tasks, warnings). Raises ZohoImportError with a readable message on failure.
     """
@@ -750,18 +780,34 @@ async def fetch_open_tasks(
     if not token:
         raise ZohoImportError("Zoho connection expired — reconnect Zoho in Settings and try again.")
 
+    zoho_uid = getattr(config, "zoho_user_id", None) or None
+    zoho_email = getattr(config, "zoho_email", None) or None
+    if not zoho_uid and not zoho_email:
+        raise ZohoImportError(
+            "Zoho account has no user id/email on file — reconnect Zoho in Settings so AutoDev "
+            "can import only tasks assigned to you."
+        )
+
+    wanted = parse_status_filter(status_filter)
     base = f"{_projects_api_base(config)}/portal/{portal}/projects/{project_id}/tasks/"
     warnings: list[str] = []
     found: list[dict] = []
-    undetermined = 0
+    skipped_other = 0
+    skipped_unknown = 0
+    skipped_status = 0
     range_ = 100
+    # Prefer Zoho's owner filter (same as get_tasks / webhook intent); still verify client-side.
+    list_params: dict = {"range": range_}
+    if zoho_uid:
+        list_params["owner"] = zoho_uid
     try:
         async with httpx.AsyncClient(timeout=20) as client:
             for page in range(max_pages):
+                params = {**list_params, "index": page * range_ + 1}
                 resp = await client.get(
                     base,
                     headers={"Authorization": f"Zoho-oauthtoken {token}"},
-                    params={"index": page * range_ + 1, "range": range_},
+                    params=params,
                 )
                 if resp.status_code == 204:  # no content
                     break
@@ -769,21 +815,45 @@ async def fetch_open_tasks(
                     raise ZohoImportError(f"Zoho returned {resp.status_code}: {resp.text[:200]}")
                 tasks = resp.json().get("tasks", [])
                 for t in tasks:
-                    if not task_is_open(t):
+                    if wanted:
+                        # Explicit status list: match names only (still skip completed/100%)
+                        if t.get("completed") in (True, "true"):
+                            continue
+                        try:
+                            if int(float(str(t.get("percent_complete", 0) or 0))) >= 100:
+                                continue
+                        except ValueError:
+                            pass
+                        if not task_matches_statuses(t, wanted):
+                            skipped_status += 1
+                            continue
+                    elif not task_is_open(t):
                         continue
-                    mine = task_assigned_to(t, config.zoho_user_id, config.zoho_email)
-                    if mine is False:
-                        continue
-                    if mine is None:
-                        undetermined += 1
-                    found.append(normalize_task(t))
+                    mine = task_assigned_to(t, zoho_uid, zoho_email)
+                    if mine is True:
+                        found.append(normalize_task(t))
+                    elif mine is False:
+                        skipped_other += 1
+                    else:
+                        # No owners on the payload — do not import (stricter than before)
+                        skipped_unknown += 1
                 if len(tasks) < range_:
                     break
     except httpx.HTTPError as exc:
         raise ZohoImportError(f"Could not reach Zoho: {exc}")
-    if undetermined:
+    if wanted:
         warnings.append(
-            f"{undetermined} task(s) were included because Zoho did not say who they are assigned to."
+            f"Status filter: {', '.join(wanted)} "
+            f"({skipped_status} task(s) skipped for other statuses)."
+        )
+    if skipped_unknown:
+        warnings.append(
+            f"Skipped {skipped_unknown} open task(s) with no owner listed in Zoho "
+            f"(only tasks assigned to you are imported)."
+        )
+    if skipped_other and not zoho_uid:
+        warnings.append(
+            f"Skipped {skipped_other} open task(s) assigned to someone else."
         )
     return [t for t in found if t["task_id"]], warnings
 

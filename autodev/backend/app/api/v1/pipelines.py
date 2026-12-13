@@ -168,7 +168,16 @@ async def import_open_tasks(
     config = await _zoho_config_for(db, current_user)
     try:
         portal, zpid = _zoho_scope(project)
-        tasks, warnings = await fetch_open_tasks(config, db, portal=portal, project_id=zpid)
+        # Request override wins; else project setting; blank = all non-closed assigned to you
+        status_filter = data.statuses if data.statuses is not None else getattr(project, "zoho_import_statuses", None)
+        if data.statuses is not None:
+            project.zoho_import_statuses = (data.statuses.strip() or None)
+        tasks, warnings = await fetch_open_tasks(
+            config, db,
+            portal=portal,
+            project_id=zpid,
+            status_filter=status_filter,
+        )
     except ZohoImportError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
     created = []

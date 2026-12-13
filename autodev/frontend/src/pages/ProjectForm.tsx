@@ -39,6 +39,7 @@ export default function ProjectForm() {
     human_intervention: true,
     workspace_file: '',
     import_open_tasks: false,
+    zoho_import_statuses: '',
     auto_create_pr: false,
   })
   const [workspaceServices, setWorkspaceServices] = useState<WorkspaceService[]>([])
@@ -107,6 +108,7 @@ export default function ProjectForm() {
           human_intervention: p.human_intervention !== false,
           workspace_file: p.workspace_file || '',
           import_open_tasks: p.import_open_tasks === true,
+          zoho_import_statuses: p.zoho_import_statuses || '',
           auto_create_pr: p.auto_create_pr === true,
         })
         setWorkspaceServices(
@@ -214,6 +216,7 @@ export default function ProjectForm() {
         backend_dir: dirMode === 'workspace' ? '' : form.backend_dir,
         workspace_file: dirMode === 'workspace' ? (form.workspace_file.trim() || null) : null,
         import_open_tasks: form.import_open_tasks,
+        zoho_import_statuses: form.zoho_import_statuses.trim() || null,
         auto_create_pr: form.auto_create_pr,
         pr_checklist: form.pr_checklist.filter(Boolean),
         git_provider: form.git_provider || null,
@@ -874,12 +877,27 @@ export default function ProjectForm() {
           </div>
 
           {/* Existing open tasks */}
-          <div className="border-t pt-4">
-            <label className="block text-sm font-medium text-gray-700 mb-2">Tasks already assigned to you in Zoho</label>
+          <div className="border-t pt-4 space-y-3">
+            <label className="block text-sm font-medium text-gray-700">Tasks already assigned to you in Zoho</label>
+            <div>
+              <label className="block text-xs font-medium text-gray-600 mb-1">
+                Import statuses (optional)
+              </label>
+              <input
+                className="w-full rounded-lg border px-3 py-2 text-sm"
+                value={form.zoho_import_statuses}
+                onChange={(e) => set('zoho_import_statuses', e.target.value)}
+                placeholder="Open, In Progress"
+              />
+              <p className="mt-1 text-xs text-gray-400">
+                Comma-separated Zoho status names. Leave blank to fetch all non-closed tasks assigned to you.
+                Used for Auto-import and Dashboard → Fetch my open tasks.
+              </p>
+            </div>
             <div className="grid grid-cols-2 gap-3">
               {([
                 [false, 'Manual', 'Nothing is fetched. Add a task by pasting its Zoho URL (Dashboard → Import from Zoho), or let new assignments arrive by webhook.'],
-                [true, 'Auto-import now', `Right after saving, fetch your open tasks from Zoho and list them as "Imported". Nothing starts until you press Start on each.`],
+                [true, 'Auto-import now', `Right after saving, fetch Zoho tasks assigned to you (filtered by statuses above, or all non-closed if blank) and list them as "Imported". Nothing starts until you press Start on each.`],
               ] as const).map(([val, title, desc]) => (
                 <button
                   key={title}
@@ -895,7 +913,7 @@ export default function ProjectForm() {
               ))}
             </div>
             {form.import_open_tasks && (
-              <p className="mt-2 text-xs text-gray-500">
+              <p className="text-xs text-gray-500">
                 Requires Zoho to be connected (Settings). Uses the portal / project above, or your account defaults when blank.
               </p>
             )}
