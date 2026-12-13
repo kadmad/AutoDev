@@ -3,7 +3,9 @@ Pipeline Orchestrator — state machine that drives pipeline runs.
 Called by the rq worker for each pipeline run.
 """
 import asyncio
+import os
 import traceback
+from typing import Optional
 from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,8 +27,68 @@ from app.agents.frontend_developer import FrontendDeveloperAgent
 from app.agents.monolithic_developer import MonolithicDeveloperAgent
 from app.agents.pr_creator import PRCreatorAgent, PRCreatorAgent as PRC
 from app.agents.zoho_updater import ZohoUpdaterAgent
-from app.services.redis_service import publish_stage, publish_log, publish_pipeline_event
+from app.services.redis_service import (
+    publish_stage, publish_log, publish_pipeline_event, is_cancelled,
+)
+from app.services.redaction import redact
 from app.services import github_service
+from app.services import workspace as wsvc
+from app.services.claude_service import is_token_exhausted, extract_retry_hint
+
+
+CANCELLED_MESSAGE = "Cancelled by user"
+
+
+class PipelineCancelled(Exception):
+    """Raised at orchestrator checkpoints once the user has cancelled the run."""
+
+
+def _raise_if_cancelled(run_id) -> None:
+    if is_cancelled(str(run_id)):
+        raise PipelineCancelled()
+
+
+async def cleanup_run_resources(run: PipelineRun, project: Project):
+    """Stop the run's test server and remove its git worktree (best effort, never raises)."""
+    run_id = str(run.id)
+    try:
+        if project.server_port and project.server_start_command:
+            await _kill_port(_get_run_port(run_id, project.server_port))
+        pid_file = f"/tmp/autodev-testpid-{run_id[:8]}"
+        try:
+            os.kill(int(open(pid_file).read().strip()), 9)
+        except Exception:
+            pass
+        try:
+            os.remove(pid_file)
+        except Exception:
+            pass
+        if run.workspace_repos and run.worktree_path:
+            await wsvc.cleanup_workspace(run.workspace_repos, run.worktree_path)
+        elif run.worktree_path:
+            base_dir = project.monolithic_dir or project.backend_dir or project.frontend_dir or "/tmp"
+            await _cleanup_worktree(base_dir, run.worktree_path, run_id)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Orchestrator] cleanup for {run_id} failed: {exc}", flush=True)
+
+
+async def _finish_cancelled(run_id: str, project_id: str):
+    """Leave a cancelled run in a clean terminal state (failed / 'Cancelled by user')."""
+    async with AsyncSessionLocal() as db:
+        run = await _get_run(db, run_id)
+        project = await _get_project(db, project_id)
+        if not run:
+            return
+        run.status = "failed"
+        run.error_message = CANCELLED_MESSAGE
+        await db.commit()
+        if project:
+            await cleanup_run_resources(run, project)
+            run.worktree_path = None
+            await db.commit()
+            publish_pipeline_event(str(project.user_id), run_id, "failed", "failed")
+        publish_stage(run_id, "failed")
+        publish_log(run_id, f"[Orchestrator] Pipeline {CANCELLED_MESSAGE.lower()}")
 
 
 async def run_pipeline(run_id: str, project_id: str):
@@ -42,6 +104,11 @@ async def run_pipeline(run_id: str, project_id: str):
                 return
 
             await _orchestrate(db, run, project)
+        except PipelineCancelled:
+            try:
+                await _finish_cancelled(run_id, project_id)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Orchestrator] could not finalise cancelled run {run_id}: {exc}", flush=True)
         except Exception as e:
             # Fetch run again in case the session is poisoned
             tb = traceback.format_exc()
@@ -59,27 +126,35 @@ async def run_pipeline(run_id: str, project_id: str):
 async def _orchestrate(db: AsyncSession, run: PipelineRun, project: Project):
     run_id = str(run.id)
 
+    # Always refresh from DB — user may have toggled human_intervention after the job was enqueued
+    await db.refresh(run)
+    _raise_if_cancelled(run_id)
+
     # Stage: task_received → planning
     if run.status == "task_received":
         # Immediately mark In Progress in Zoho before doing anything else
         await _update_zoho(db, run, project, "planning")
         await _transition(db, run, "planning")
 
-    # Stage: planning
+    # Stage: planning → plan_review (human) OR developing (auto-mode)
     if run.status == "planning":
+        _raise_if_cancelled(run_id)
         await _do_planning(db, run, project)
-        return  # Pause at plan_review
+        if run.status == "plan_review":
+            return  # Human gate — wait for user approval
+        # human_intervention=False: plan was auto-approved, status is now "developing" — fall through
 
-    # Stage: developing (triggered by /plan/approve)
+    # Stage: developing (triggered by /plan/approve OR auto-approved above)
     came_from_development = False
     if run.status == "developing":
+        _raise_if_cancelled(run_id)
         await _do_development(db, run, project)
         came_from_development = True
-        # Fall through: _do_development transitions to "testing",
-        # so the next if block runs immediately in the same orchestrator call.
+        # Fall through: _do_development transitions to "testing"
 
-    # Stage: testing — run playwright tests, then pause for human verification
+    # Stage: testing — run playwright tests, then pause OR auto-advance
     if run.status == "testing":
+        _raise_if_cancelled(run_id)
         if came_from_development:
             # Always re-run: fresh code was just written, playwright must re-test
             await _do_testing(db, run, project)
@@ -93,12 +168,36 @@ async def _orchestrate(db: AsyncSession, run: PipelineRun, project: Project):
             has_scenarios = tr and tr.scenarios and tr.scenarios not in ('[]', '', 'null')
             if not has_scenarios:
                 await _do_testing(db, run, project)
-        return  # Pause here — user reviews results and clicks approve/rework
+        # Re-fetch run: _do_testing uses fresh inner sessions that don't update
+        # the outer `run` object — refresh ensures we see the committed status.
+        await db.refresh(run)
+        if run.status == "testing":
+            return  # Still at human gate (human_intervention=True OR playwright tests failed)
+        # human_intervention=False and all tests passed: status is "creating_mr" — fall through
 
-    # Stage: creating_mr (triggered by /tests/approve)
+    # Stage: creating_mr (triggered by /tests/approve OR auto-advanced above)
     if run.status == "creating_mr":
+        _raise_if_cancelled(run_id)
+        await db.refresh(run)  # Ensure run is fresh/persistent before _do_create_mr
         await _do_create_mr(db, run, project)
         return
+
+
+async def _get_resume_session_id(db: AsyncSession, pipeline_run_id, agent_type: str) -> Optional[str]:
+    """Return the most recent claude_session_id for the given agent type, if any."""
+    from app.models.agent_run import AgentRun
+    result = await db.execute(
+        select(AgentRun)
+        .where(
+            AgentRun.pipeline_run_id == pipeline_run_id,
+            AgentRun.agent_type == agent_type,
+            AgentRun.claude_session_id.isnot(None),
+        )
+        .order_by(AgentRun.started_at.desc())
+        .limit(1)
+    )
+    ar = result.scalar_one_or_none()
+    return ar.claude_session_id if ar else None
 
 
 async def _do_planning(db: AsyncSession, run: PipelineRun, project: Project):
@@ -116,6 +215,24 @@ async def _do_planning(db: AsyncSession, run: PipelineRun, project: Project):
 
     agent = PlannerAgent(run_id)
     cwd = project.monolithic_dir or project.backend_dir or project.frontend_dir or "/tmp"
+    workspace_repos = None
+    if project.workspace_file:
+        try:
+            scan = await wsvc.scan_workspace(project.workspace_file)
+        except ValueError as exc:
+            await _fail(db, run, f"Workspace could not be read: {exc}")
+            return
+        cwd = scan.root
+        workspace_repos = [r.to_dict() for r in scan.repos]
+        publish_log(run_id, f"[Orchestrator] Workspace: {len(scan.repos)} repositories — "
+                            + ", ".join(r.name for r in scan.repos))
+        for w in scan.warnings:
+            publish_log(run_id, f"[Orchestrator] Workspace warning: {w}")
+
+    # Resume the previous claude session if one exists (token-exhausted resume)
+    resume_sid = await _get_resume_session_id(db, run.id, "planner")
+    if resume_sid:
+        publish_log(run_id, f"[Orchestrator] Resuming planner session {resume_sid}")
 
     result = await agent.run(
         project_dir=cwd,
@@ -124,31 +241,157 @@ async def _do_planning(db: AsyncSession, run: PipelineRun, project: Project):
         task_title=run.zoho_task_title or "Untitled Task",
         task_description=run.zoho_task_description or "",
         previous_feedback=feedback,
+        resume_session_id=resume_sid,
+        workspace_repos=workspace_repos,
         db=db,
     )
 
     if not result.success:
-        await _fail(db, run, result.error or "Planning failed")
+        combined = (result.output or "") + " " + (result.error or "")
+        if is_token_exhausted(combined):
+            publish_log(run_id, "[Orchestrator] Token exhaustion detected in planner — pausing pipeline")
+            await _fail(db, run, _token_exhausted_msg("planning", combined))
+        else:
+            await _fail(db, run, result.error or "Planning failed")
         return
 
     # Upsert plan (update content if replanning, else create)
+    from datetime import datetime
     version = (last_plan.version if last_plan else 0) + 1
     if last_plan and not last_plan.content:
         # Empty plan created by replan API — fill it
         last_plan.content = result.output
         last_plan.version = version
+        saved_plan = last_plan
     else:
-        plan = Plan(
+        saved_plan = Plan(
             pipeline_run_id=run.id,
             content=result.output,
             version=version,
         )
-        db.add(plan)
+        db.add(saved_plan)
 
-    await _transition(db, run, "plan_review")
-    await db.commit()
-    publish_stage(run_id, "plan_review")
-    await _update_zoho(db, run, project, "plan_review", comment=_fmt_plan_comment(result.output))
+    if not run.human_intervention:
+        # Auto-mode: stamp approved_at and go straight to developing
+        publish_log(run_id, "[Orchestrator] Auto-mode: human_intervention=False — auto-approving plan")
+        if not saved_plan.approved_at:
+            saved_plan.approved_at = datetime.utcnow()
+        await _transition(db, run, "developing")
+        await db.commit()
+        publish_stage(run_id, "developing")
+    else:
+        await _transition(db, run, "plan_review")
+        await db.commit()
+        publish_stage(run_id, "plan_review")
+        await _update_zoho(db, run, project, "plan_review", comment=_fmt_plan_comment(result.output))
+
+
+async def _setup_feature_branch(project_dir: str, base_branch: str, branch_name: str, run_id: str):
+    """Checkout base branch, pull latest, then create a clean feature branch."""
+    async def _git(*args):
+        proc = await asyncio.create_subprocess_exec(
+            "git", *args,
+            cwd=project_dir,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await proc.communicate()
+        return proc.returncode, out.decode().strip(), err.decode().strip()
+
+    # 1. Stash any uncommitted changes so checkout doesn't fail
+    rc, out, err = await _git("stash")
+    if out or err:
+        publish_log(run_id, f"[git:{project_dir}] stash → {out or err}")
+
+    # 2. Checkout base branch (e.g. develop / main)
+    rc, out, err = await _git("checkout", base_branch)
+    if rc == 0:
+        publish_log(run_id, f"[git:{project_dir}] checkout {base_branch} ✓")
+    else:
+        publish_log(run_id, f"[git:{project_dir}] WARNING: checkout {base_branch} failed: {err}")
+        return  # Can't continue safely
+
+    # 3. Pull latest from remote
+    rc, out, err = await _git("pull", "origin", base_branch)
+    if rc == 0:
+        publish_log(run_id, f"[git:{project_dir}] pull origin {base_branch} ✓")
+    else:
+        publish_log(run_id, f"[git:{project_dir}] WARNING: pull failed: {err}")
+
+    # 4. Delete existing feature branch if present (clean slate for re-runs)
+    rc, _, _ = await _git("rev-parse", "--verify", branch_name)
+    if rc == 0:
+        rc2, _, err2 = await _git("branch", "-D", branch_name)
+        if rc2 == 0:
+            publish_log(run_id, f"[git:{project_dir}] deleted existing branch {branch_name}")
+        else:
+            publish_log(run_id, f"[git:{project_dir}] WARNING: could not delete {branch_name}: {err2}")
+
+    # 5. Create fresh feature branch from latest base branch
+    rc, out, err = await _git("checkout", "-b", branch_name)
+    if rc == 0:
+        publish_log(run_id, f"[git:{project_dir}] created branch {branch_name} ✓")
+    else:
+        publish_log(run_id, f"[git:{project_dir}] WARNING: checkout -b {branch_name} failed: {err}")
+
+
+def _is_dual_repo(project: Project) -> bool:
+    """True when frontend and backend live in separate git repositories."""
+    if project.monolithic_dir:
+        return False
+    if not (project.frontend_dir and project.backend_dir):
+        return False
+    fe_repo = (project.frontend_repo_full_name or project.repo_full_name or "").strip()
+    be_repo = (project.backend_repo_full_name or project.repo_full_name or "").strip()
+    # Dual-repo only when BOTH repos are configured and they differ
+    return bool(fe_repo and be_repo and fe_repo != be_repo)
+
+
+def _dir_base_branch(project: Project, d: str) -> str:
+    """Return the appropriate base branch for a given project directory."""
+    if d == project.backend_dir:
+        return project.backend_base_branch or project.base_branch or "develop"
+    if d == project.frontend_dir:
+        return project.frontend_base_branch or project.base_branch or "develop"
+    return project.base_branch or "develop"
+
+
+def resolve_test_cwd(run: PipelineRun, project: Project) -> str:
+    """Directory the project's test server must be started from for this run.
+
+    Uses the run's isolated worktree when there is one (so tests exercise THIS run's code), mapped
+    to the backend/frontend sub-directory for split projects; otherwise the project directories.
+    """
+    base = project.monolithic_dir or project.backend_dir or project.frontend_dir or "/tmp"
+    if run.workspace_repos and run.worktree_path:
+        # staging dir holding one sub-directory per repository — the server command can `cd <repo> && …`
+        return run.worktree_path
+    if run.worktree_path:
+        for sub in (project.backend_dir, project.frontend_dir):
+            if sub and not project.monolithic_dir:
+                return _worktree_subdir(base, sub, run.worktree_path)
+        return run.worktree_path
+    return base
+
+
+def _worktree_subdir(project_dir: str, sub_dir: str, worktree_path: str) -> str:
+    """
+    Map an original project sub-directory into the equivalent path inside a worktree.
+
+    Example:
+        project_dir  = /projects/myapp
+        sub_dir      = /projects/myapp/backend
+        worktree_path = /projects/myapp/.autodev_worktrees/pipeline-abc/
+        → /projects/myapp/.autodev_worktrees/pipeline-abc/backend
+    """
+    try:
+        rel = os.path.relpath(sub_dir, project_dir)
+        if rel == ".":
+            return worktree_path
+        return os.path.join(worktree_path, rel)
+    except ValueError:
+        # relpath fails across drives on Windows — fall back to original
+        return sub_dir
 
 
 async def _do_development(db: AsyncSession, run: PipelineRun, project: Project):
@@ -166,82 +409,7 @@ async def _do_development(db: AsyncSession, run: PipelineRun, project: Project):
 
     await _update_zoho(db, run, project, "developing", comment=_fmt_dev_start_comment(run, project))
 
-    project_dir = project.monolithic_dir or project.backend_dir or project.frontend_dir or "/tmp"
-    base_branch = project.base_branch or "develop"
-
-    # Pull latest from base branch before starting work to reduce merge conflicts
-    publish_log(run_id, f"[system] Pulling latest from {base_branch} before development...")
-    pull_proc = await asyncio.create_subprocess_exec(
-        "git", "pull", "origin", base_branch,
-        cwd=project_dir,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    pull_stdout, pull_stderr = await pull_proc.communicate()
-    if pull_proc.returncode == 0:
-        publish_log(run_id, f"[system] git pull origin {base_branch} — OK")
-    else:
-        publish_log(run_id, f"[system] git pull origin {base_branch} — warning: {pull_stderr.decode().strip()[:200]}")
-
-    # Capture HEAD SHA before agents run so we can undo any commits they make
-    head_before = await _git_head_sha(project_dir)
-
-    tasks = []
-    task_number = run.zoho_task_number or ""
-
-    if project.monolithic_dir:
-        # Single agent handles everything in one directory (Django, Rails, etc.)
-        publish_log(run_id, f"[Orchestrator] Monolithic project — running single agent in {project.monolithic_dir}")
-        mono_agent = MonolithicDeveloperAgent(run_id)
-        tech_stack = " + ".join(filter(None, [project.backend_tech, project.frontend_tech]))
-        tasks.append(mono_agent.run(
-            project_dir=project.monolithic_dir,
-            task_title=run.zoho_task_title or "",
-            approved_plan=plan_content,
-            tech_stack=tech_stack,
-            task_number=task_number,
-            db=db,
-        ))
-    else:
-        # Separate backend / frontend agents run in parallel
-        if project.backend_dir:
-            backend_agent = BackendDeveloperAgent(run_id)
-            tasks.append(backend_agent.run(
-                backend_dir=project.backend_dir,
-                backend_tech=project.backend_tech or "fastapi",
-                task_title=run.zoho_task_title or "",
-                approved_plan=plan_content,
-                task_number=task_number,
-                db=db,
-            ))
-
-        if project.frontend_dir:
-            frontend_agent = FrontendDeveloperAgent(run_id)
-            tasks.append(frontend_agent.run(
-                frontend_dir=project.frontend_dir,
-                frontend_tech=project.frontend_tech or "react",
-                task_title=run.zoho_task_title or "",
-                approved_plan=plan_content,
-                task_number=task_number,
-                db=db,
-            ))
-
-    if tasks:
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        for r in results:
-            if isinstance(r, Exception) or (hasattr(r, "success") and not r.success):
-                error = str(r) if isinstance(r, Exception) else r.error
-                await _fail(db, run, f"Development failed: {error}")
-                return
-
-    # Safety net: if the agents committed despite being told not to, undo those
-    # commits while keeping all file changes in the working directory.
-    if head_before:
-        await _undo_agent_commits(project_dir, head_before, run_id)
-
-    # Pre-compute branch name and store it so the testing stage diff endpoint
-    # can reference it, but do NOT commit or push yet — that happens only after
-    # the user approves the manual test cases.
+    # Pre-compute branch name so we can set up git before running agents
     branch_name = PRC.make_branch_name(
         run.zoho_task_id or str(run.id),
         run.zoho_task_title or "autodev-task",
@@ -250,9 +418,279 @@ async def _do_development(db: AsyncSession, run: PipelineRun, project: Project):
     run.feature_branch = branch_name
     await db.commit()
 
+    if project.workspace_file:
+        await _do_workspace_development(db, run, project, plan_content)
+        return
+
+    project_dir = project.monolithic_dir or project.backend_dir or project.frontend_dir or "/tmp"
+    dual_repo = _is_dual_repo(project)
+
+    # --- Worktree isolation ---
+    # Skip worktrees for dual-repo projects: worktrees are scoped to one git repo
+    # and can't span separate frontend/backend repositories.
+    if dual_repo:
+        worktree_path = None
+        publish_log(run_id, "[Orchestrator] Dual-repo project — skipping worktree isolation")
+    else:
+        worktree_path = await _create_worktree(project_dir, run_id, _dir_base_branch(project, project_dir))
+
+    if worktree_path:
+        publish_log(run_id, f"[Orchestrator] Worktree created at {worktree_path}")
+        run.worktree_path = worktree_path
+        short_id = run_id.replace("-", "")[:12]
+        run.worktree_branch = f"autodev/{short_id}"
+        await db.commit()
+        # Use worktree paths for all agents
+        wt_monolithic = _worktree_subdir(project_dir, project.monolithic_dir, worktree_path) if project.monolithic_dir else None
+        wt_backend = _worktree_subdir(project_dir, project.backend_dir, worktree_path) if project.backend_dir else None
+        wt_frontend = _worktree_subdir(project_dir, project.frontend_dir, worktree_path) if project.frontend_dir else None
+        effective_project_dir = worktree_path
+        # The worktree is already on its own branch (created by `git worktree add -b`).
+        # No need to run _setup_feature_branch — the branch is already isolated.
+        worktree_branch_name = run.worktree_branch
+    else:
+        publish_log(run_id, "[Orchestrator] Worktree creation skipped — using project dir(s) directly")
+        wt_monolithic = project.monolithic_dir
+        wt_backend = project.backend_dir
+        wt_frontend = project.frontend_dir
+        effective_project_dir = project_dir
+        worktree_branch_name = branch_name
+        # Classic path: set up feature branch in each project dir using its own base branch
+        dirs_seen_classic: set[str] = set()
+        for d in [project.monolithic_dir, project.backend_dir, project.frontend_dir]:
+            if d and d not in dirs_seen_classic:
+                dirs_seen_classic.add(d)
+                dir_base = _dir_base_branch(project, d)
+                await _setup_feature_branch(d, dir_base, branch_name, run_id)
+
+    # Capture HEAD SHA before agents run so we can undo any commits they make
+    head_before = await _git_head_sha(effective_project_dir)
+
+    tasks = []
+    task_number = run.zoho_task_number or ""
+
+    if project.monolithic_dir and wt_monolithic:
+        # Single agent handles everything in one directory (Django, Rails, etc.)
+        publish_log(run_id, f"[Orchestrator] Monolithic project — running single agent in {wt_monolithic}")
+        mono_agent = MonolithicDeveloperAgent(run_id)
+        tech_stack = " + ".join(filter(None, [project.backend_tech, project.frontend_tech]))
+        mono_resume_sid = await _get_resume_session_id(db, run.id, "monolithic_dev")
+        if mono_resume_sid:
+            publish_log(run_id, f"[Orchestrator] Resuming monolithic_dev session {mono_resume_sid}")
+        tasks.append(mono_agent.run(
+            project_dir=wt_monolithic,
+            task_title=run.zoho_task_title or "",
+            approved_plan=plan_content,
+            tech_stack=tech_stack,
+            task_number=task_number,
+            resume_session_id=mono_resume_sid,
+            db=db,
+        ))
+    else:
+        # Separate backend / frontend agents run in parallel
+        if project.backend_dir and wt_backend:
+            backend_agent = BackendDeveloperAgent(run_id)
+            be_resume_sid = await _get_resume_session_id(db, run.id, "backend_dev")
+            if be_resume_sid:
+                publish_log(run_id, f"[Orchestrator] Resuming backend_dev session {be_resume_sid}")
+            tasks.append(backend_agent.run(
+                backend_dir=wt_backend,
+                backend_tech=project.backend_tech or "fastapi",
+                task_title=run.zoho_task_title or "",
+                approved_plan=plan_content,
+                task_number=task_number,
+                resume_session_id=be_resume_sid,
+                db=db,
+            ))
+
+        if project.frontend_dir and wt_frontend:
+            frontend_agent = FrontendDeveloperAgent(run_id)
+            fe_resume_sid = await _get_resume_session_id(db, run.id, "frontend_dev")
+            if fe_resume_sid:
+                publish_log(run_id, f"[Orchestrator] Resuming frontend_dev session {fe_resume_sid}")
+            tasks.append(frontend_agent.run(
+                frontend_dir=wt_frontend,
+                frontend_tech=project.frontend_tech or "react",
+                task_title=run.zoho_task_title or "",
+                approved_plan=plan_content,
+                task_number=task_number,
+                resume_session_id=fe_resume_sid,
+                db=db,
+            ))
+
+    if tasks:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for r in results:
+            if isinstance(r, Exception) or (hasattr(r, "success") and not r.success):
+                error = str(r) if isinstance(r, Exception) else r.error
+                output = "" if isinstance(r, Exception) else (r.output or "")
+                combined = output + " " + (error or "")
+                if is_token_exhausted(combined):
+                    publish_log(run_id, "[Orchestrator] Token exhaustion detected in developer agent — pausing pipeline")
+                    await _fail(db, run, _token_exhausted_msg("developing", combined))
+                else:
+                    await _fail(db, run, f"Development failed: {error}")
+                return
+
+    # Safety net: if the agents committed despite being told not to, undo those
+    # commits while keeping all file changes in the working directory.
+    if head_before:
+        await _undo_agent_commits(effective_project_dir, head_before, run_id)
+
     await _transition(db, run, "testing")
     await db.commit()
     publish_stage(run_id, "testing")
+
+
+async def _do_workspace_development(db: AsyncSession, run: PipelineRun, project: Project, plan_content: str):
+    """Multi-repo development: one git worktree per affected repository, one Claude session across all."""
+    run_id = str(run.id)
+    try:
+        scan = await wsvc.scan_workspace(project.workspace_file)
+    except ValueError as exc:
+        await _fail(db, run, f"Workspace could not be read: {exc}")
+        return
+
+    # Drop leftovers of an earlier attempt (e.g. resume from developing) before choosing again
+    if run.workspace_repos:
+        await wsvc.cleanup_workspace(run.workspace_repos, run.worktree_path)
+        run.workspace_repos = None
+        run.worktree_path = None
+        await db.commit()
+
+    chosen, how = wsvc.select_affected_repos(plan_content, scan.repos)
+    publish_log(run_id, f"[Orchestrator] Affected repositories ({how}): " + ", ".join(r.name for r in chosen))
+
+    staging, entries, warnings = await wsvc.create_workspace_worktrees(
+        run_id, chosen, project.base_branch
+    )
+    for w in warnings:
+        publish_log(run_id, f"[Orchestrator] Workspace warning: {w}")
+    if not entries:
+        await _fail(db, run, "Could not create a worktree in any affected repository: " + "; ".join(warnings))
+        return
+
+    run.workspace_repos = entries
+    run.worktree_path = staging
+    run.worktree_branch = wsvc.branch_for(run_id)
+    run.feature_branch = run.worktree_branch
+    await db.commit()
+    for e in entries:
+        publish_log(run_id, f"[Orchestrator] {e['name']}: {e['worktree_path']} ({e['branch']} from {e['base_branch']})")
+
+    agent = MonolithicDeveloperAgent(run_id)
+    resume_sid = await _get_resume_session_id(db, run.id, "monolithic_dev")
+    result = await agent.run(
+        project_dir=staging,
+        task_title=run.zoho_task_title or "",
+        approved_plan=plan_content,
+        tech_stack=" + ".join(filter(None, [project.backend_tech, project.frontend_tech])),
+        task_number=run.zoho_task_number or "",
+        resume_session_id=resume_sid,
+        workspace_repos=entries,
+        db=db,
+    )
+    if not result.success:
+        combined = (result.output or "") + " " + (result.error or "")
+        if is_token_exhausted(combined):
+            publish_log(run_id, "[Orchestrator] Token exhaustion detected in developer agent — pausing pipeline")
+            await _fail(db, run, _token_exhausted_msg("developing", combined))
+        else:
+            await _fail(db, run, f"Development failed: {result.error}")
+        return
+
+    # Safety net: undo commits the agent made despite instructions (changes stay in the working tree)
+    for e in entries:
+        if await wsvc.reset_agent_commits(e):
+            publish_log(run_id, f"[Orchestrator] {e['name']}: undid commits made by the agent (changes kept)")
+
+    changed = [e["name"] for e in entries if await wsvc.has_changes(e)]
+    publish_log(run_id, "[Orchestrator] Repositories with changes: " + (", ".join(changed) or "none"))
+
+    await _transition(db, run, "testing")
+    await db.commit()
+    publish_stage(run_id, "testing")
+
+
+async def _create_workspace_mrs(
+    db: AsyncSession, run: PipelineRun, project: Project, common_kwargs: dict,
+    default_provider: Optional[str], default_token: str, parse_mr_output,
+) -> Optional[list]:
+    """One PR/MR per changed repository. Returns the MergeRequests, or None after failing the run.
+
+    Idempotent: repositories that already have a MergeRequest row for this run are skipped, so a
+    retry after a partial failure only creates what is missing.
+    """
+    run_id = str(run.id)
+    entries = run.workspace_repos or []
+    existing = (await db.execute(
+        select(MergeRequest).where(MergeRequest.pipeline_run_id == run.id)
+    )).scalars().all()
+    done = {m.repo_name for m in existing if m.repo_name}
+    created: list[MergeRequest] = list(existing)
+
+    changed = [e for e in entries if await wsvc.has_changes(e)]
+    if not changed and not done:
+        await _fail(db, run, "The agent made no changes in any workspace repository — nothing to open a PR for.")
+        return None
+
+    names = ", ".join(e["name"] for e in changed)
+
+    async def token_for(provider: Optional[str]) -> str:
+        if provider == default_provider and default_token:
+            return default_token
+        if provider:
+            gc = (await db.execute(
+                select(GitConfig).where(GitConfig.user_id == project.user_id, GitConfig.provider == provider)
+            )).scalar_one_or_none()
+            if gc and gc.access_token:
+                return gc.access_token
+        return (project.gitlab_token or "") if provider == "gitlab" else default_token
+
+    for e in changed:
+        if e["name"] in done:
+            continue
+        provider = e.get("provider") or default_provider
+        if not provider or not e.get("repo_full_name"):
+            await _fail(
+                db, run,
+                f"{e['name']}: cannot create a PR — its 'origin' remote ({e.get('remote_url') or 'none'}) "
+                "is not a recognised GitHub/GitLab repository.",
+                cleanup=False,
+            )
+            return None
+        kwargs = dict(common_kwargs)
+        kwargs.update(
+            git_provider=provider,
+            git_token=await token_for(provider),
+            gitlab_repo_url=e.get("https_url") or "" if provider == "gitlab" else "",
+            gitlab_project_id="",
+            gitlab_token=await token_for("gitlab") if provider == "gitlab" else "",
+            feature_branch=e["branch"],
+            extra_description=(
+                f"\n## Multi-repository change\nThis PR is one part of a change spanning: {names}.\n"
+                f"This PR covers: **{e['name']}**.\n"
+            ),
+        )
+        publish_log(run_id, f"[Orchestrator] PR for {e['name']}: {e['repo_full_name']} ({e['base_branch']}) via {provider}")
+        res = await PRCreatorAgent(run_id).run(
+            base_branch=e["base_branch"], repo_full_name=e["repo_full_name"],
+            project_dir=e["worktree_path"], **kwargs,
+        )
+        if not res.success:
+            await _fail(db, run, f"{e['name']}: {res.error or 'PR creation failed'}", cleanup=False)
+            return None
+        url, mid, actual_base = parse_mr_output(res.output, e["base_branch"])
+        mr = MergeRequest(
+            pipeline_run_id=run.id, gitlab_mr_id=mid, mr_url=url,
+            title=f"[AutoDev][{e['name']}] {run.zoho_task_title}",
+            source_branch=e["branch"], target_branch=actual_base,
+            status="open", repo_type="workspace", repo_name=e["name"],
+        )
+        db.add(mr)
+        await db.commit()  # persist per repo so a later failure keeps the PRs already opened
+        created.append(mr)
+    return created
 
 
 async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
@@ -280,7 +718,10 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
             publish_log(run_id, f"[Orchestrator] Plan snippet: {plan_content[snippet_start:snippet_start+400]}")
     all_scenarios = _extract_scenarios_from_plan(plan_content)
     playwright_scenarios = [s for s in all_scenarios if s.get('type') == 'playwright']
-    manual_scenarios = [s for s in all_scenarios if s.get('type') != 'playwright']
+    api_scenarios = _parse_api_scenarios_from_plan(plan_content)
+    manual_scenarios = [] if not run.human_intervention else [s for s in all_scenarios if s.get('type') not in ('playwright', 'api')]
+    if not run.human_intervention:
+        publish_log(run_id, "[Orchestrator] Auto-mode: skipping manual test scenarios")
     publish_log(run_id, f"[Orchestrator] Extracted {len(playwright_scenarios)} playwright + {len(manual_scenarios)} manual scenario(s)")
     for i, s in enumerate(all_scenarios):
         publish_log(run_id, f"[Orchestrator]   [{i+1}] [{s.get('type','manual')}] {s['name']}")
@@ -288,24 +729,43 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
     browser_output = None
     browser_status = "skipped"
 
+    # Determine the working directory for the test server.
+    # If a worktree was created during _do_development, use it so tests run
+    # against THIS pipeline's isolated code — not the shared project directory.
+    test_cwd_base = resolve_test_cwd(run, project)
+
     if playwright_scenarios and project.server_start_command and project.server_port:
-        publish_log(run_id, "[Orchestrator] Starting project server for browser tests...")
+        run_port = _get_run_port(run_id, project.server_port)
+        await _kill_port(run_port)
+        srv_cmd = _server_cmd_with_port(project.server_start_command, run_port)
+        # --noreload prevents Django from spawning a child watcher that survives terminate()
+        if "manage.py runserver" in srv_cmd and "--noreload" not in srv_cmd:
+            srv_cmd += " --noreload"
+        publish_log(run_id, f"[Orchestrator] Starting project server on port {run_port} (cwd={test_cwd_base}): {srv_cmd}")
+        srv_log = open(f"/tmp/autodev-srv-{run_id[:8]}.log", "w")
         server_proc = await asyncio.create_subprocess_shell(
-            project.server_start_command,
-            cwd=project.backend_dir or project.frontend_dir or "/tmp",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+            srv_cmd,
+            cwd=test_cwd_base,
+            stdout=srv_log,
+            stderr=srv_log,
         )
-        await asyncio.sleep(5)  # allow server to boot
+        ready = await _wait_for_port(run_port, timeout=40)
+        if not ready:
+            srv_log.flush()
+            try:
+                last_lines = open(srv_log.name).read()[-800:]
+            except Exception:
+                last_lines = ""
+            publish_log(run_id, f"[Orchestrator] Server did not come up on port {run_port} after 40s. Log tail:\n{last_lines}")
+        else:
+            publish_log(run_id, f"[Orchestrator] Server ready on port {run_port}")
+            await asyncio.sleep(3)  # extra wait for app to fully initialize
         try:
             from app.agents.browser_test_agent import BrowserTestAgent
             b_agent = BrowserTestAgent(run_id=run_id)
-            # Close the DB session before the long-running browser test so the
-            # connection isn't held idle (PostgreSQL drops idle connections).
-            await db.close()
             b_result = await b_agent.run(
-                project_dir=project.backend_dir or project.frontend_dir or "/tmp",
-                port=project.server_port,
+                project_dir=test_cwd_base,
+                port=run_port,
                 task_title=run.zoho_task_title or "",
                 task_description=run.zoho_task_description or "",
                 scenarios=playwright_scenarios,
@@ -324,18 +784,71 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
                 s['status'] = 'pending'
         finally:
             try:
-                server_proc.terminate()
-            except ProcessLookupError:
-                pass  # process already exited — that's fine
-            publish_log(run_id, "[Orchestrator] Project server stopped")
+                srv_log.close()
+            except Exception:
+                pass
+            if manual_scenarios:
+                # Keep server alive so the user can do manual testing
+                try:
+                    pid_file = f"/tmp/autodev-testpid-{run_id[:8]}"
+                    with open(pid_file, "w") as pf:
+                        pf.write(str(server_proc.pid))
+                except Exception:
+                    pass
+                publish_log(run_id, f"[Orchestrator] Server kept alive on port {run_port} for manual testing → http://localhost:{run_port}")
+            else:
+                try:
+                    server_proc.terminate()
+                except ProcessLookupError:
+                    pass
+                publish_log(run_id, "[Orchestrator] Project server stopped")
     elif playwright_scenarios:
         publish_log(run_id, "[Orchestrator] No server configured — playwright scenarios skipped")
         browser_status = "skipped"
     else:
         publish_log(run_id, "[Orchestrator] No playwright scenarios — skipping browser tests")
 
-    # Combine: playwright first (with auto-status), then manual
-    scenarios = playwright_scenarios + manual_scenarios
+    # Run API tests (curl + MongoDB check)
+    if api_scenarios and project.server_start_command and project.server_port:
+        publish_log(run_id, f"[Orchestrator] Running {len(api_scenarios)} API test scenario(s) with curl + MongoDB…")
+        api_scenarios = await _run_api_tests(
+            run_id, project, api_scenarios,
+            run_port=_get_run_port(run_id, project.server_port),
+            worktree_cwd=test_cwd_base if run.worktree_path else None,
+        )
+    elif api_scenarios:
+        publish_log(run_id, "[Orchestrator] API test scenarios found but no server configured — marking as skipped")
+        for s in api_scenarios:
+            s['status'] = 'skipped'
+
+    # If there are manual scenarios but no playwright run started the server, start it now
+    if manual_scenarios and project.server_start_command and project.server_port and not playwright_scenarios:
+        run_port = _get_run_port(run_id, project.server_port)
+        await _kill_port(run_port)
+        srv_cmd = _server_cmd_with_port(project.server_start_command, run_port)
+        if "manage.py runserver" in srv_cmd and "--noreload" not in srv_cmd:
+            srv_cmd += " --noreload"
+        publish_log(run_id, f"[Orchestrator] Starting server for manual testing on port {run_port}: {srv_cmd}")
+        manual_srv_log = open(f"/tmp/autodev-manualsrv-{run_id[:8]}.log", "w")
+        manual_proc = await asyncio.create_subprocess_shell(
+            srv_cmd, cwd=test_cwd_base,
+            stdout=manual_srv_log, stderr=manual_srv_log,
+        )
+        ready = await _wait_for_port(run_port, timeout=40)
+        if ready:
+            publish_log(run_id, f"[Orchestrator] Manual test server ready → http://localhost:{run_port}")
+        else:
+            publish_log(run_id, f"[Orchestrator] Server may not be ready on port {run_port} — check logs")
+        try:
+            pid_file = f"/tmp/autodev-testpid-{run_id[:8]}"
+            with open(pid_file, "w") as pf:
+                pf.write(str(manual_proc.pid))
+        except Exception:
+            pass
+        manual_srv_log.close()
+
+    # Combine: playwright first, then api, then manual
+    scenarios = playwright_scenarios + api_scenarios + manual_scenarios
 
     publish_log(run_id, "[Orchestrator] Waiting for user to complete manual testing…")
 
@@ -356,14 +869,49 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
         fresh_db.add(test)
         await fresh_db.commit()
 
-    # Stay at 'testing' — this is the interactive human gate.
-    # The user will tick off scenarios and click "Testing Done".
-    # The approve_tests API endpoint will then advance to creating_mr.
-    publish_stage(run_id, "testing")
+    if not run.human_intervention:
+        # Auto-mode: skip human gate if all playwright tests passed (or there were none)
+        playwright_all_passed = (
+            not playwright_scenarios or
+            browser_status in ("passed", "skipped")
+        )
+        if playwright_all_passed:
+            publish_log(run_id, "[Orchestrator] Auto-mode: all tests passed — auto-approving, proceeding to create MR")
+            async with AsyncSessionLocal() as mr_db:
+                mr_run = await _get_run(mr_db, run_id)
+                if mr_run:
+                    await _transition(mr_db, mr_run, "creating_mr")
+                    await mr_db.commit()
+            publish_stage(run_id, "creating_mr")
+            # Re-fetch run so _orchestrate fall-through sees "creating_mr"
+            run.status = "creating_mr"
+            run.current_stage = "creating_mr"
+        else:
+            publish_log(run_id, "[Orchestrator] Auto-mode: playwright tests FAILED — pausing for human review")
+            publish_stage(run_id, "testing")
+    else:
+        # Standard mode: always pause for human review
+        publish_log(run_id, "[Orchestrator] Waiting for user to complete manual testing…")
+        publish_stage(run_id, "testing")
 
 
 async def _do_create_mr(db: AsyncSession, run: PipelineRun, project: Project):
     run_id = str(run.id)
+
+    # Kill any test server that was kept alive during manual testing
+    if project.server_port and project.server_start_command:
+        run_port = _get_run_port(run_id, project.server_port)
+        await _kill_port(run_port)
+        pid_file = f"/tmp/autodev-testpid-{run_id[:8]}"
+        try:
+            pid = int(open(pid_file).read().strip())
+            os.kill(pid, 9)
+        except Exception:
+            pass
+        try:
+            os.remove(pid_file)
+        except Exception:
+            pass
 
     # Fetch the user's git config, preferring the provider set on the project
     preferred_provider = project.git_provider  # "github", "gitlab", or None
@@ -393,7 +941,7 @@ async def _do_create_mr(db: AsyncSession, run: PipelineRun, project: Project):
     )
     has_gitlab = project.git_provider == "gitlab" or project.gitlab_repo_url or project.gitlab_project_id
 
-    if not has_github and not has_gitlab:
+    if not has_github and not has_gitlab and not run.workspace_repos:
         publish_log(run_id, "[Orchestrator] No git provider configured — skipping PR creation")
         await _transition(db, run, "completed")
         await db.commit()
@@ -415,11 +963,17 @@ async def _do_create_mr(db: AsyncSession, run: PipelineRun, project: Project):
     )
     plan = plan_result.scalar_one_or_none()
 
-    branch_name = PRC.make_branch_name(
-        run.zoho_task_id or str(run.id),
-        run.zoho_task_title or "autodev-task",
-        task_number=run.zoho_task_number or "",
-    )
+    # Use the worktree branch if this run has an isolated worktree; otherwise fall
+    # back to the classic per-task feature branch.
+    if run.worktree_branch:
+        branch_name = run.worktree_branch
+        publish_log(run_id, f"[Orchestrator] Using worktree branch for PR: {branch_name}")
+    else:
+        branch_name = PRC.make_branch_name(
+            run.zoho_task_id or str(run.id),
+            run.zoho_task_title or "autodev-task",
+            task_number=run.zoho_task_number or "",
+        )
     run.feature_branch = branch_name
     await db.commit()
 
@@ -430,8 +984,8 @@ async def _do_create_mr(db: AsyncSession, run: PipelineRun, project: Project):
         if git_config and git_config.access_token
         else (project.gitlab_token or "")
     )
-    effective_repo = project.repo_full_name or ""
-    project_dir = project.backend_dir or project.frontend_dir or "/tmp"
+    # Use worktree as project_dir for git push so we push only this pipeline's branch
+    project_dir = run.worktree_path or project.monolithic_dir or project.backend_dir or project.frontend_dir or "/tmp"
 
     # Fetch final test scenarios (if user ran manual testing)
     test_scenarios = None
@@ -448,61 +1002,136 @@ async def _do_create_mr(db: AsyncSession, run: PipelineRun, project: Project):
         except Exception:
             pass
 
-    agent = PRCreatorAgent(run_id)
-    result = await agent.run(
+    plan_content = plan.content if plan else ""
+    common_kwargs = dict(
         feature_branch=branch_name,
-        base_branch=project.base_branch,
         task_title=run.zoho_task_title or "",
         task_description=run.zoho_task_description or "",
-        plan_content=plan.content if plan else "",
+        plan_content=plan_content,
         pr_checklist=project.pr_checklist or [],
         gitlab_repo_url=project.gitlab_repo_url or "",
         gitlab_project_id=project.gitlab_project_id or "",
         gitlab_token=project.gitlab_token or "",
         git_provider=effective_provider,
-        repo_full_name=effective_repo,
         git_token=effective_token,
-        project_dir=project_dir,
         task_number=run.zoho_task_number or "",
         test_scenarios=test_scenarios,
         db=db,
     )
 
-    if not result.success:
-        await _fail(db, run, result.error or "MR creation failed")
-        return
+    def _parse_mr_output(output: str, default_base: str):
+        url, mid, actual_base = "", "", default_base
+        for line in output.splitlines():
+            if "MR created:" in line:
+                url = line.split("MR created:")[-1].strip()
+            if "MR ID:" in line:
+                mid = line.split("MR ID:")[-1].strip()
+            if "Base branch:" in line:
+                actual_base = line.split("Base branch:")[-1].strip()
+        return url, mid, actual_base
 
-    # Parse MR URL, ID, and actual base branch from output
-    mr_url = ""
-    mr_id = ""
-    actual_base_branch = project.base_branch  # default; overridden if GitHub used a fallback
-    for line in result.output.splitlines():
-        if "MR created:" in line:
-            mr_url = line.split("MR created:")[-1].strip()
-        if "MR ID:" in line:
-            mr_id = line.split("MR ID:")[-1].strip()
-        if "Base branch:" in line:
-            actual_base_branch = line.split("Base branch:")[-1].strip()
+    created_mrs: list[MergeRequest] = []
 
-    # Save MR record with the branch GitHub actually used
-    mr = MergeRequest(
-        pipeline_run_id=run.id,
-        gitlab_mr_id=mr_id,
-        mr_url=mr_url,
-        title=f"[AutoDev] {run.zoho_task_title}",
-        source_branch=branch_name,
-        target_branch=actual_base_branch,
-        status="open",
-    )
-    db.add(mr)
+    if run.workspace_repos:
+        publish_log(run_id, "[Orchestrator] Workspace project — creating one PR per changed repository")
+        created_mrs = await _create_workspace_mrs(
+            db, run, project, common_kwargs, effective_provider, effective_token, _parse_mr_output
+        )
+        if created_mrs is None:
+            return
 
-    # Transition to pr_open — pipeline stays here until GitHub webhook fires.
-    # Completed/closed is set only when the PR is merged or closed on GitHub.
+    elif _is_dual_repo(project):
+        publish_log(run_id, "[Orchestrator] Dual-repo project — creating separate PRs for backend and frontend")
+
+        # ── Backend PR ──
+        be_repo = project.backend_repo_full_name or project.repo_full_name or ""
+        be_base = project.backend_base_branch or project.base_branch or "develop"
+        be_dir  = project.backend_dir or "/tmp"
+        publish_log(run_id, f"[Orchestrator] Backend PR: {be_repo} ({be_base}) from {be_dir}")
+        be_agent = PRCreatorAgent(run_id)
+        be_result = await be_agent.run(
+            base_branch=be_base, repo_full_name=be_repo, project_dir=be_dir, **common_kwargs
+        )
+        if not be_result.success:
+            await _fail(db, run, be_result.error or "Backend MR creation failed")
+            return
+        be_url, be_id, be_actual_base = _parse_mr_output(be_result.output, be_base)
+        created_mrs.append(MergeRequest(
+            pipeline_run_id=run.id, gitlab_mr_id=be_id, mr_url=be_url,
+            title=f"[AutoDev][Backend] {run.zoho_task_title}",
+            source_branch=branch_name, target_branch=be_actual_base,
+            status="open", repo_type="backend",
+        ))
+
+        # ── Frontend PR ──
+        fe_repo = project.frontend_repo_full_name or project.repo_full_name or ""
+        fe_base = project.frontend_base_branch or project.base_branch or "develop"
+        fe_dir  = project.frontend_dir or "/tmp"
+        publish_log(run_id, f"[Orchestrator] Frontend PR: {fe_repo} ({fe_base}) from {fe_dir}")
+        fe_agent = PRCreatorAgent(run_id)
+        fe_result = await fe_agent.run(
+            base_branch=fe_base, repo_full_name=fe_repo, project_dir=fe_dir, **common_kwargs
+        )
+        if not fe_result.success:
+            await _fail(db, run, fe_result.error or "Frontend MR creation failed")
+            return
+        fe_url, fe_id, fe_actual_base = _parse_mr_output(fe_result.output, fe_base)
+        created_mrs.append(MergeRequest(
+            pipeline_run_id=run.id, gitlab_mr_id=fe_id, mr_url=fe_url,
+            title=f"[AutoDev][Frontend] {run.zoho_task_title}",
+            source_branch=branch_name, target_branch=fe_actual_base,
+            status="open", repo_type="frontend",
+        ))
+
+    else:
+        # ── Single-repo / monolithic PR (existing behaviour) ──
+        effective_repo = project.repo_full_name or ""
+        agent = PRCreatorAgent(run_id)
+        result = await agent.run(
+            base_branch=project.base_branch,
+            repo_full_name=effective_repo,
+            project_dir=project_dir,
+            **common_kwargs,
+        )
+        if not result.success:
+            await _fail(db, run, result.error or "MR creation failed")
+            return
+        mr_url, mr_id, actual_base_branch = _parse_mr_output(result.output, project.base_branch)
+        created_mrs.append(MergeRequest(
+            pipeline_run_id=run.id, gitlab_mr_id=mr_id, mr_url=mr_url,
+            title=f"[AutoDev] {run.zoho_task_title}",
+            source_branch=branch_name, target_branch=actual_base_branch,
+            status="open", repo_type="monolithic",
+        ))
+
+    for mr_obj in created_mrs:
+        db.add(mr_obj)
+
+    # Transition to pr_open — stays here until all PRs are confirmed merged.
+    await db.refresh(run)
     await _transition(db, run, "pr_open")
     await db.commit()
     publish_stage(run_id, "pr_open")
 
-    # Post PR link to Zoho as a comment only — do NOT change the % complete
+    # Variables for Zoho comment (use first MR for backward compat)
+    first_mr = created_mrs[0] if created_mrs else None
+    mr_url_for_zoho = first_mr.mr_url if first_mr else ""
+    if run.workspace_repos:
+        mr_url_for_zoho = "\n  ".join(f"{m.repo_name}: {m.mr_url}" for m in created_mrs)
+    actual_base_branch = first_mr.target_branch if first_mr else (project.base_branch or "")
+
+    # Clean up worktree — branch has been pushed, local copy no longer needed.
+    if run.worktree_path:
+        publish_log(run_id, f"[Orchestrator] Cleaning up worktree at {run.worktree_path}")
+        if run.workspace_repos:
+            await wsvc.cleanup_workspace(run.workspace_repos, run.worktree_path)
+        else:
+            wt_project_dir = project.monolithic_dir or project.backend_dir or project.frontend_dir or "/tmp"
+            await _cleanup_worktree(wt_project_dir, run.worktree_path, run_id)
+        run.worktree_path = None
+        await db.commit()
+
+    # Post PR link(s) to Zoho as a comment
     if run.zoho_task_id:
         config_result = await db.execute(
             select(ZohoConfig).where(ZohoConfig.user_id == project.user_id)
@@ -510,28 +1139,40 @@ async def _do_create_mr(db: AsyncSession, run: PipelineRun, project: Project):
         config = config_result.scalar_one_or_none()
         if config:
             from app.services.zoho_service import post_zoho_comment
+            _pr_portal = project.zoho_portal_name if (project.zoho_portal_name and project.zoho_project_id) else None
+            _pr_project = project.zoho_project_id if (project.zoho_portal_name and project.zoho_project_id) else None
             await post_zoho_comment(
                 config=config,
                 task_id=run.zoho_task_id,
                 comment=_fmt_pr_comment(
                     branch_name=branch_name,
                     base_branch=actual_base_branch,
-                    mr_url=mr_url,
+                    mr_url=mr_url_for_zoho,
                     task_title=run.zoho_task_title or "",
                 ),
                 db=db,
-                portal_name=project.zoho_portal_name or None,
-                project_id=project.zoho_project_id or None,
+                portal_name=_pr_portal,
+                project_id=_pr_project,
             )
 
 
-async def _fail(db: AsyncSession, run: PipelineRun, error: str):
+def _token_exhausted_msg(stage: str, combined_output: str) -> str:
+    """Build a TOKEN_EXHAUSTED error message, optionally embedding retry hint."""
+    hint = extract_retry_hint(combined_output)
+    retry_hint = f" Try again in {hint}." if hint else ""
+    return f"[TOKEN_EXHAUSTED:{stage}] Claude hit the token/rate limit during {stage}.{retry_hint} Resume this pipeline when tokens are available."
+
+
+async def _fail(db: AsyncSession, run: PipelineRun, error: str, cleanup: bool = True):
     # Rollback any failed transaction before writing — prevents "session in error state" bug
     try:
         await db.rollback()
     except Exception:
         pass
     run.status = "failed"
+    if is_cancelled(str(run.id)):
+        error = CANCELLED_MESSAGE  # agents were killed by a cancel — don't report that as a crash
+    error = redact(error)
     # Keep current_stage as the actual last stage so UI can highlight where it failed
     run.error_message = error
     await db.commit()
@@ -541,11 +1182,25 @@ async def _fail(db: AsyncSession, run: PipelineRun, error: str):
         project = await _get_project(db, str(run.project_id))
         if project:
             publish_pipeline_event(str(project.user_id), str(run.id), "failed", "failed")
+        # Clean up worktree on failure so we don't leave orphaned directories
+        # (workspace PR failures keep their worktrees so a retry can open the missing PRs)
+        if run.worktree_path and project and cleanup:
+            base_dir = project.monolithic_dir or project.backend_dir or project.frontend_dir or "/tmp"
+            try:
+                if run.workspace_repos:
+                    await wsvc.cleanup_workspace(run.workspace_repos, run.worktree_path)
+                else:
+                    await _cleanup_worktree(base_dir, run.worktree_path, str(run.id))
+            except Exception:
+                pass
+            run.worktree_path = None
+            await db.commit()
     except Exception:
         pass
 
 
 async def _transition(db: AsyncSession, run: PipelineRun, new_status: str):
+    _raise_if_cancelled(run.id)  # a cancel must never be overwritten by a late stage transition
     run.status = new_status
     run.current_stage = new_status
     await db.commit()
@@ -565,6 +1220,16 @@ async def _update_zoho(db: AsyncSession, run: PipelineRun, project: Project, sta
     if not config:
         return
 
+    # Only use per-project portal/project overrides when BOTH are explicitly set.
+    # If only one is set the pair is incomplete and the URL would be wrong — fall
+    # back to the account-level zoho_config values instead.
+    if project.zoho_portal_name and project.zoho_project_id:
+        portal_override = project.zoho_portal_name
+        project_override = project.zoho_project_id
+    else:
+        portal_override = None
+        project_override = None
+
     updater = ZohoUpdaterAgent(str(run.id))
     await updater.run(
         pipeline_stage=stage,
@@ -572,8 +1237,8 @@ async def _update_zoho(db: AsyncSession, run: PipelineRun, project: Project, sta
         zoho_config=config,
         db=db,
         comment=comment,
-        portal_name=project.zoho_portal_name or None,
-        project_id=project.zoho_project_id or None,
+        portal_name=portal_override,
+        project_id=project_override,
     )
 
 
@@ -602,21 +1267,59 @@ def _fmt_testing_comment() -> str:
     )
 
 
+# A scenario marker such as "**Playwright Scenario: x**", "Scenario: x" or "**API Scenario: x**".
+# These lines live INSIDE a section and must never be treated as a section heading.
+_SCENARIO_MARKER_RE = re.compile(r'^\W*(?:(?:Playwright|API|Manual)\s+)?Scenario\s*:', re.IGNORECASE)
+
+# Words that identify a real top-level plan section heading.
+_SECTION_KEYWORDS_RE = re.compile(
+    r'\b(Backend|Frontend|Playwright\s+Test|Manual\s+Test|API\s+Test|Test\s+Scenarios?|'
+    r'Implementation|Database|Summary|Risks?|Notes?|Dependencies|Overview|Rollout|Migration)\b',
+    re.IGNORECASE,
+)
+
+
+def _is_section_heading(line: str) -> bool:
+    """
+    True if `line` starts a new top-level plan section.
+
+    Counts: any markdown '#' heading; a numbered / bold heading ('3. Foo', '**3. Foo**',
+    '3. **Foo**', '**Foo**') that names a known section. Scenario markers, 'Steps:' /
+    'Expected:' lines and ordinary numbered list items are NOT headings.
+    """
+    stripped = line.strip()
+    if not stripped or _SCENARIO_MARKER_RE.match(stripped):
+        return False
+    if re.match(r'^#{1,6}\s+\S', stripped):
+        return True
+    # numbered or bold-only heading lines must be short and mention a known section word
+    core = re.sub(r'^(?:[-*]\s*)?(?:\*\*)?\s*(?:\d+[.)]\s*)?(?:\*\*)?\s*', '', stripped)
+    is_numbered = bool(re.match(r'^(?:\*\*)?\s*\d+[.)]\s', stripped))
+    is_bold_only = bool(re.match(r'^\*\*[^*]+\*\*:?$', stripped))
+    # Section titles are short ("Implementation Order", "Backend Changes (FastAPI)"); a long
+    # numbered line is a step/sentence that merely mentions a keyword.
+    if (is_numbered or is_bold_only) and len(core.split()) <= 8 and _SECTION_KEYWORDS_RE.search(core):
+        return True
+    return False
+
+
 def _find_plan_section(plan_content: str, header_pattern: str) -> str:
     """
-    Robust line-by-line section extractor.
-    Finds the first line containing header_pattern (case-insensitive),
-    then captures body lines until the next heading-like line.
+    Line-by-line section extractor.
+
+    Finds the first heading-like line matching header_pattern (case-insensitive) and returns the
+    body up to the next real section heading (see `_is_section_heading`). Scenario markers
+    inside the section ("**Playwright Scenario: ...**") never terminate it, whether or not a
+    blank line follows the section header.
     Handles any prefix: '3. **Playwright...', '## Playwright...', '**Playwright...', etc.
     """
     header_re = re.compile(header_pattern, re.IGNORECASE)
-    # Matches lines that start a new section (number+dot, #heading, or bold ALL-CAPS word)
-    next_heading_re = re.compile(r'^\s*(?:#{1,6}\s|\d+\.\s|[-*]\s*\*\*[A-Z]|\*\*[A-Z])', re.IGNORECASE)
 
     lines = plan_content.splitlines()
     start = None
     for i, line in enumerate(lines):
-        if header_re.search(line):
+        # Only consider short, heading-like lines — not sentences that merely mention the name.
+        if len(line) <= 160 and header_re.search(line) and not _SCENARIO_MARKER_RE.match(line.strip()):
             start = i + 1
             break
     if start is None:
@@ -624,8 +1327,7 @@ def _find_plan_section(plan_content: str, header_pattern: str) -> str:
 
     body_lines = []
     for line in lines[start:]:
-        # Stop at the next major section heading
-        if next_heading_re.match(line) and body_lines:
+        if _is_section_heading(line):
             break
         body_lines.append(line)
 
@@ -657,6 +1359,493 @@ def _parse_scenario_chunks(section: str, prefix_pattern: str, type_tag: str) -> 
     return results
 
 
+def _parse_api_scenarios_from_plan(plan_content: str) -> list[dict]:
+    """
+    Parse API Test Scenarios from the plan.
+    Looks for the '**API Scenario: ...**' heading blocks and extracts
+    Method, Path, Body, Expected Status, DB Database, DB Collection, DB Query, DB Expected Fields.
+    """
+    if not plan_content:
+        return []
+
+    section = _find_plan_section(plan_content, r'API\s+Test\s+Scenarios?')
+    if not section:
+        return []
+
+    scenarios = []
+    # Split on each "**API Scenario:" heading
+    chunks = re.split(r'(?:\*\*\s*)?\bAPI\s+Scenario:\s*', section)
+    for chunk in chunks[1:]:
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        # First line up to ** or newline is the name
+        name_m = re.match(r'^(.+?)(?:\*\*|\n|$)', chunk)
+        name = name_m.group(1).strip() if name_m else chunk.split('\n')[0].strip()
+        if not name:
+            continue
+
+        def _field(label: str) -> str:
+            # tolerate bullets and bold labels: "- Method: POST", "**Method:** POST"
+            m = re.search(rf'^\s*[-*]*\s*\**{label}\**\s*:\**\s*(.+)$', chunk, re.IGNORECASE | re.MULTILINE)
+            return m.group(1).strip().strip('`') if m else ''
+
+        method = _field('Method').upper() or 'GET'
+        path = _field('Path') or '/'
+        body = _field('Body')
+        expected_status_raw = _field('Expected Status')
+        db_database = _field('DB Database')
+        db_collection = _field('DB Collection')
+        db_query = _field('DB Query')
+        db_expected_fields = _field('DB Expected Fields')
+
+        try:
+            expected_status = int(expected_status_raw)
+        except ValueError:
+            expected_status = 200
+
+        scenarios.append({
+            'id': str(_uuid.uuid4())[:8],
+            'type': 'api',
+            'name': name,
+            'method': method,
+            'url': path,
+            'body': body if body.lower() not in ('none', '') else '',
+            'expected_status': expected_status,
+            'db_database': db_database,
+            'db_collection': db_collection,
+            'db_query': db_query,
+            'db_expected_fields': db_expected_fields,
+            'status': 'pending',
+            'steps': f'{method} {path}',
+            'expected': f'HTTP {expected_status}' + (f', document in {db_collection}' if db_collection else ''),
+        })
+
+    return scenarios
+
+
+async def _create_worktree(project_dir: str, run_id: str, base_branch: str | None = None) -> str | None:
+    """
+    Create an isolated git worktree for this pipeline run.
+
+    Layout:  <project_dir>/.autodev_worktrees/pipeline-<run_id>/
+    Branch:  autodev/<run_id_short>
+    Start point: the project's base branch (local branch, else origin/<base>), falling back to
+    HEAD only if neither exists — so the resulting PR contains just this run's changes rather than
+    whatever feature branch happens to be checked out in the main working copy.
+
+    Returns the worktree path on success, or None if the project is not a
+    git repo or worktree creation fails (caller falls back to project_dir).
+    """
+    short_id = run_id.replace("-", "")[:12]
+    branch = f"autodev/{short_id}"
+    worktree_path = os.path.join(project_dir, ".autodev_worktrees", f"pipeline-{short_id}")
+
+    async def _git(*args):
+        proc = await asyncio.create_subprocess_exec(
+            "git", *args,
+            cwd=project_dir,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await proc.communicate()
+        return proc.returncode, out.decode().strip(), err.decode().strip()
+
+    # Verify this is a git repo
+    rc, _, _ = await _git("rev-parse", "--git-dir")
+    if rc != 0:
+        return None
+
+    # Remove stale worktree directory if it exists (re-run of same pipeline)
+    if os.path.exists(worktree_path):
+        await _git("worktree", "remove", "--force", worktree_path)
+        import shutil
+        try:
+            shutil.rmtree(worktree_path, ignore_errors=True)
+        except Exception:
+            pass
+
+    # Prune stale worktree refs
+    await _git("worktree", "prune")
+
+    # Delete existing branch of same name
+    rc, _, _ = await _git("rev-parse", "--verify", branch)
+    if rc == 0:
+        await _git("branch", "-D", branch)
+
+    # Keep the main repo's `git status` clean: ignore the worktrees directory locally
+    # (info/exclude is per-clone and is never committed).
+    rc, common_dir, _ = await _git("rev-parse", "--git-common-dir")
+    if rc == 0 and common_dir:
+        try:
+            exclude_path = os.path.join(
+                common_dir if os.path.isabs(common_dir) else os.path.join(project_dir, common_dir),
+                "info", "exclude",
+            )
+            os.makedirs(os.path.dirname(exclude_path), exist_ok=True)
+            existing = open(exclude_path).read() if os.path.exists(exclude_path) else ""
+            if ".autodev_worktrees/" not in existing:
+                with open(exclude_path, "a") as ef:
+                    ef.write(("" if existing.endswith("\n") or not existing else "\n") + ".autodev_worktrees/\n")
+        except Exception:
+            pass
+
+    # Choose the start point
+    start_point = "HEAD"
+    if base_branch:
+        for candidate in (base_branch, f"origin/{base_branch}"):
+            rc, _, _ = await _git("rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
+            if rc == 0:
+                start_point = candidate
+                break
+        publish_log(run_id, f"[Orchestrator] Worktree start point: {start_point}"
+                            + ("" if start_point != "HEAD" else f" (base branch '{base_branch}' not found locally)"))
+
+    rc, out, err = await _git("worktree", "add", "-b", branch, worktree_path, start_point)
+    if rc != 0:
+        publish_log(run_id, f"[Orchestrator] git worktree add failed: {err}")
+        return None
+
+    return worktree_path
+
+
+async def _cleanup_worktree(project_dir: str, worktree_path: str, run_id: str):
+    """Remove the git worktree and its branch after the pipeline finishes."""
+    if not worktree_path or not os.path.isabs(worktree_path):
+        return
+    short_id = run_id.replace("-", "")[:12]
+    branch = f"autodev/{short_id}"
+
+    async def _git(*args):
+        proc = await asyncio.create_subprocess_exec(
+            "git", *args,
+            cwd=project_dir,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await proc.communicate()
+        return proc.returncode, out.decode().strip(), err.decode().strip()
+
+    try:
+        await _git("worktree", "remove", "--force", worktree_path)
+    except Exception:
+        pass
+
+    import shutil
+    try:
+        shutil.rmtree(worktree_path, ignore_errors=True)
+    except Exception:
+        pass
+
+    await _git("worktree", "prune")
+    # Delete the branch (it's already been pushed / PR created — safe to remove locally)
+    await _git("branch", "-D", branch)
+
+
+_MONGO_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}$")
+_MONGO_FORBIDDEN_OPERATORS = ("$where", "$function", "$accumulator", "$expr")
+_ALLOWED_HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+
+
+def _normalise_mongo_filter(raw: str) -> str | None:
+    """Turn the planner's `DB Query` (JSON or mongo-shell style `{ email: 'x' }`) into a strict JSON
+    object string, or None if it isn't a plain filter document. The result is embedded in the
+    mongosh script via JSON.parse(<string literal>) so it can never contain executable JavaScript."""
+    text = (raw or "").strip().strip("`")
+    if not text.startswith("{") or not text.endswith("}"):
+        return None
+    candidates = [text]
+    # mongo-shell style: unquoted keys and single-quoted strings
+    lenient = re.sub(r"([{,]\s*)([A-Za-z_$][\w$]*)\s*:", r'\1"\2":', text)
+    lenient = re.sub(r"'([^'\\]*)'", r'"\1"', lenient)
+    candidates.append(lenient)
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+        except Exception:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        dumped = json.dumps(parsed)
+        if any(op in dumped for op in _MONGO_FORBIDDEN_OPERATORS):
+            return None
+        return dumped
+    return None
+
+
+# Ports that belong to AutoDev itself or to common local infrastructure. A per-run test-server port
+# is never allowed to land on one of these, and _kill_port() refuses to touch them.
+PROTECTED_PORTS = frozenset({22, 80, 443, 3000, 3306, 5173, 5432, 6379, 8000, 8080, 27017})
+
+
+def _get_run_port(run_id: str, base_port: int) -> int:
+    """Returns a stable unique port for this run derived from its UUID.
+    Two concurrent pipeline runs on the same project will get different ports
+    (e.g. base=8001 → run A gets 8001+247, run B gets 8001+519).
+    Range: base_port to base_port+899 (900 slots). Protected ports are skipped.
+    """
+    offset = int(run_id.replace('-', ''), 16) % 900
+    port = base_port + offset
+    while port in PROTECTED_PORTS and port < 65535:
+        port += 1
+    return port
+
+
+async def _wait_for_port(port: int, timeout: int = 40) -> bool:
+    """Poll until port accepts TCP connections or timeout. Returns True if ready."""
+    import socket
+    deadline = asyncio.get_event_loop().time() + timeout
+    while asyncio.get_event_loop().time() < deadline:
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", port), timeout=1
+            )
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            await asyncio.sleep(1)
+    return False
+
+
+async def _kill_port(port: int):
+    """Kill any process already listening on the given port (avoids EADDRINUSE).
+
+    Never touches PROTECTED_PORTS (AutoDev's own API/UI, databases, ...) nor this process.
+    """
+    if port in PROTECTED_PORTS:
+        print(f"[Orchestrator] refusing to kill processes on protected port {port}", flush=True)
+        return
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "lsof", "-ti", f":{port}",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await proc.communicate()
+        pids = [p for p in out.decode().split() if p.isdigit() and int(p) not in (os.getpid(), os.getppid())]
+        for pid in pids:
+            try:
+                import signal
+                os.kill(int(pid), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+        if pids:
+            await asyncio.sleep(0.5)
+    except Exception:
+        pass
+
+
+def _server_cmd_with_port(cmd: str, port: int) -> str:
+    """
+    Ensure the server start command uses the configured port.
+    If the port number already appears in the command, return as-is.
+
+      'python manage.py runserver'  →  'python manage.py runserver 8001'
+      'uvicorn app.main:app'        →  'uvicorn app.main:app --port 8001'
+      'flask run'                   →  'flask run --port 8001'
+      'next dev'                    →  'next dev --port 8001'
+      'vite'                        →  'vite --port 8001'
+      'npm run dev'                 →  'PORT=8001 npm run dev'
+      'yarn dev'                    →  'PORT=8001 yarn dev'
+      'node server.js'              →  'node server.js 8001'  (positional fallback)
+    """
+    port_str = str(port)
+    if port_str in cmd:
+        return cmd  # port already specified
+
+    lower = cmd.lower()
+    if "manage.py runserver" in lower:
+        return f"{cmd} {port_str}"
+    if "uvicorn" in lower or "gunicorn" in lower:
+        return f"{cmd} --port {port_str}"
+    if "flask run" in lower:
+        return f"{cmd} --port {port_str}"
+    if "next dev" in lower or "next start" in lower:
+        return f"{cmd} --port {port_str}"
+    # Raw vite CLI (not through npm/yarn/pnpm)
+    tokens = lower.split()
+    if tokens and tokens[0] in ("vite",):
+        return f"{cmd} --port {port_str}"
+    # npm / yarn / pnpm / bun — PORT env var is respected by Vite, CRA, and most Node servers
+    if tokens and tokens[0] in ("npm", "yarn", "pnpm", "bun"):
+        return f"PORT={port_str} {cmd}"
+    # Unknown server — positional port as fallback
+    return f"{cmd} {port_str}"
+
+
+async def _run_api_tests(run_id: str, project, api_scenarios: list[dict], run_port: int | None = None, worktree_cwd: str | None = None) -> list[dict]:
+    """
+    For each API scenario: run curl against the running server, then verify
+    the expected document exists in MongoDB using mongosh.
+    run_port: dynamic port for this pipeline run (isolates concurrent pipelines).
+              Falls back to project.server_port if not provided.
+    worktree_cwd: if set, start the server from the worktree directory instead of
+                  project.backend_dir so tests run against isolated code.
+    """
+    port = run_port if run_port is not None else project.server_port
+    cwd = worktree_cwd or project.backend_dir or project.frontend_dir or project.monolithic_dir or '/tmp'
+
+    # Kill any stale process on the port, then start fresh
+    await _kill_port(port)
+    srv_cmd = _server_cmd_with_port(project.server_start_command, port)
+    if "manage.py runserver" in srv_cmd and "--noreload" not in srv_cmd:
+        srv_cmd += " --noreload"
+    publish_log(run_id, f"[APITest] Starting project server on port {port}: {srv_cmd}")
+    api_srv_log = open(f"/tmp/autodev-apisrv-{run_id[:8]}.log", "w")
+    server_proc = await asyncio.create_subprocess_shell(
+        srv_cmd,
+        cwd=cwd,
+        stdout=api_srv_log,
+        stderr=api_srv_log,
+    )
+    ready = await _wait_for_port(port, timeout=40)
+    if not ready:
+        api_srv_log.flush()
+        try:
+            last_lines = open(api_srv_log.name).read()[-800:]
+        except Exception:
+            last_lines = ""
+        publish_log(run_id, f"[APITest] Server did not come up on port {port} after 40s. Log tail:\n{last_lines}")
+
+    try:
+        for scenario in api_scenarios:
+            method = str(scenario.get('method', 'GET')).strip().upper()
+            path = str(scenario.get('url', '/')).strip()
+            if method not in _ALLOWED_HTTP_METHODS or not path.startswith('/') or any(c.isspace() or c in '@\\' for c in path):
+                publish_log(run_id, f'[APITest] Skipping scenario with invalid method/url: {method} {path!r}')
+                scenario['status'] = 'failed'
+                scenario['actual_status'] = 0
+                scenario['actual_response'] = 'Invalid method or URL in scenario'
+                continue
+            body = scenario.get('body', '')
+            expected_status = scenario.get('expected_status', 200)
+            db_database = scenario.get('db_database', '')
+            db_collection = scenario.get('db_collection', '')
+            db_query = scenario.get('db_query', '')
+            db_expected_fields = scenario.get('db_expected_fields', '')
+
+            full_url = f'http://localhost:{port}{path}'
+            publish_log(run_id, f'[APITest] {method} {full_url}')
+
+            # Build curl command
+            response_file = f'/tmp/api_test_{run_id[:8]}_{re.sub(r"[^A-Za-z0-9_-]", "_", str(scenario["id"]))}.json'
+            curl_cmd = [
+                'curl', '-s', '-o', response_file, '-w', '%{http_code}',
+                '-X', method,
+                '-H', 'Content-Type: application/json',
+            ]
+            if body and body.strip():
+                curl_cmd += ['--data-raw', body]  # --data-raw: a body starting with '@' must not read a local file
+            curl_cmd.append(full_url)
+
+            proc = await asyncio.create_subprocess_exec(
+                *curl_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+            actual_status_str = stdout.decode().strip()
+            try:
+                actual_status = int(actual_status_str)
+            except ValueError:
+                actual_status = 0
+
+            try:
+                with open(response_file) as f:
+                    actual_response = f.read(2000)
+            except Exception:
+                actual_response = ''
+
+            scenario['actual_status'] = actual_status
+            scenario['actual_response'] = actual_response
+
+            status_ok = actual_status == expected_status
+            db_ok = True
+            db_actual = ''
+
+            # MongoDB verification
+            skip_db = not db_collection or not db_query or db_query.strip().lower() == 'skip'
+            if not skip_db:
+                mongo_uri = 'mongodb://localhost:27017'
+                filter_json = _normalise_mongo_filter(db_query)
+                if (
+                    filter_json is None
+                    or not _MONGO_NAME_RE.match(db_collection)
+                    or (db_database and not _MONGO_NAME_RE.match(db_database))
+                ):
+                    # LLM-written values are never interpolated into JavaScript unless they are
+                    # a plain filter document + simple identifiers.
+                    publish_log(run_id, '[APITest] DB check skipped: db_database/db_collection/db_query failed validation')
+                    skip_db = True
+            if not skip_db:
+                db_part = f"db.getSiblingDB({json.dumps(db_database)})" if db_database else "db"
+                mongo_script = (
+                    f"var doc = {db_part}.getCollection({json.dumps(db_collection)})"
+                    f".findOne(JSON.parse({json.dumps(filter_json)})); "
+                    f"print(JSON.stringify(doc));"
+                )
+                try:
+                    mproc = await asyncio.create_subprocess_exec(
+                        'mongosh', mongo_uri, '--quiet', '--eval', mongo_script,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    mout, _ = await asyncio.wait_for(mproc.communicate(), timeout=10)
+                    db_actual = mout.decode().strip()
+                    scenario['db_actual'] = db_actual
+
+                    if db_expected_fields and db_expected_fields.strip().lower() not in ('skip', 'none', ''):
+                        try:
+                            expected_fields = json.loads(db_expected_fields)
+                            # Strip ANSI escape codes mongosh sometimes emits
+                            clean = re.sub(r'\x1b\[[0-9;]*m', '', db_actual)
+                            actual_doc = json.loads(clean) if clean and clean not in ('null', 'undefined') else {}
+                            db_ok = all(
+                                str(actual_doc.get(k)) == str(v) for k, v in expected_fields.items()
+                            )
+                        except Exception as e:
+                            publish_log(run_id, f'[APITest] DB field check error: {e}')
+                            # Document exists check: pass if doc is not null
+                            clean = re.sub(r'\x1b\[[0-9;]*m', '', db_actual)
+                            db_ok = bool(clean and clean not in ('null', 'undefined', ''))
+                    else:
+                        clean = re.sub(r'\x1b\[[0-9;]*m', '', db_actual)
+                        db_ok = bool(clean and clean not in ('null', 'undefined', ''))
+                except asyncio.TimeoutError:
+                    publish_log(run_id, '[APITest] MongoDB query timed out')
+                    db_ok = False
+                    scenario['db_actual'] = 'timeout'
+
+            scenario['status'] = 'passed' if (status_ok and db_ok) else 'failed'
+            icon = '✓' if scenario['status'] == 'passed' else '✗'
+            publish_log(
+                run_id,
+                f'[APITest] {icon} {method} {path} → HTTP {actual_status} '
+                f'(expected {expected_status})'
+                + (f', DB: {"✓" if db_ok else "✗"}' if not skip_db else ', DB: skipped')
+            )
+    except Exception as e:
+        publish_log(run_id, f'[APITest] Error running API tests: {e}\n{traceback.format_exc()}')
+        for s in api_scenarios:
+            if s.get('status') == 'pending':
+                s['status'] = 'failed'
+    finally:
+        try:
+            server_proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            api_srv_log.close()
+        except Exception:
+            pass
+        publish_log(run_id, '[APITest] Server stopped')
+
+    return api_scenarios
+
+
 def _extract_scenarios_from_plan(plan_content: str) -> list[dict]:
     """
     Parse test scenarios from the plan, splitting into 'playwright' and 'manual' types.
@@ -678,7 +1867,7 @@ def _extract_scenarios_from_plan(plan_content: str) -> list[dict]:
 
     if manual_section:
         # Use strict prefix so "Playwright Scenario:" is NOT matched here
-        scenarios.extend(_parse_scenario_chunks(manual_section, r'(?<!Playwright\s)Scenario:', 'manual'))
+        scenarios.extend(_parse_scenario_chunks(manual_section, r'(?<!Playwright\s)(?<!API\s)Scenario:', 'manual'))
 
     if scenarios:
         return scenarios
@@ -687,7 +1876,7 @@ def _extract_scenarios_from_plan(plan_content: str) -> list[dict]:
     # Tag "Playwright Scenario:" items as playwright, plain "Scenario:" as manual.
     all_scenarios = _parse_scenario_chunks(plan_content, r'Playwright\s+Scenario:', 'playwright')
     all_scenarios += [
-        s for s in _parse_scenario_chunks(plan_content, r'(?<![Pp]laywright\s)Scenario:', 'manual')
+        s for s in _parse_scenario_chunks(plan_content, r'(?<![Pp]laywright\s)(?<![Aa][Pp][Ii]\s)Scenario:', 'manual')
         # deduplicate by name against already-found playwright ones
         if not any(p['name'] == s['name'] for p in all_scenarios)
     ]

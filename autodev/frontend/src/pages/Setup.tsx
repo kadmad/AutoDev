@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ExternalLink } from 'lucide-react'
-import { authApi, userApi, zohoAuthApi } from '../services/api'
+import { authApi, userApi, zohoAuthApi, apiErrorMessage } from '../services/api'
 import { useAuth } from '../context/AuthContext'
 import GuidanceNote from '../components/GuidanceNote'
 
@@ -42,7 +42,7 @@ export default function Setup() {
         navigate('/login', { replace: true })
         return
       }
-      setError(e.response?.data?.detail || 'Account creation failed')
+      setError(apiErrorMessage(e, 'Account creation failed'))
     } finally {
       setLoading(false)
     }
@@ -56,7 +56,7 @@ export default function Setup() {
       await userApi.updateZoho(zoho)
       setStep('connect')
     } catch (e: any) {
-      setError(e.response?.data?.detail || 'Failed to save Zoho config')
+      setError(apiErrorMessage(e, 'Failed to save Zoho config'))
     } finally {
       setLoading(false)
     }
@@ -127,7 +127,7 @@ export default function Setup() {
               {[
                 { key: 'name', label: 'Full Name', type: 'text', placeholder: 'Jane Doe' },
                 { key: 'email', label: 'Email', type: 'email', placeholder: 'jane@example.com' },
-                { key: 'password', label: 'Password', type: 'password', placeholder: '' },
+                { key: 'password', label: 'Password', type: 'password', placeholder: 'At least 8 characters' },
               ].map(({ key, label, type, placeholder }) => (
                 <div key={key}>
                   <label className="block text-sm font-medium text-gray-700 mb-1">{label}</label>
@@ -142,7 +142,7 @@ export default function Setup() {
               ))}
               <button
                 onClick={handleCreateAccount}
-                disabled={!account.name || !account.email || !account.password || loading}
+                disabled={!account.name || !account.email || account.password.length < 8 || loading}
                 className="w-full rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
               >
                 {loading ? 'Creating account...' : 'Create Account →'}

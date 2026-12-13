@@ -15,8 +15,11 @@ class ZohoUpdaterAgent(BaseAgent):
         portal_name: str = None,
         project_id: str = None,
     ) -> AgentResult:
-        zoho_status = PIPELINE_STAGE_TO_ZOHO_STATUS.get(pipeline_stage, "10")
-        self.publish_log(f"[ZohoUpdater] Setting task {zoho_task_id} completion → {zoho_status}%")
+        percent = PIPELINE_STAGE_TO_ZOHO_STATUS.get(pipeline_stage, "10")
+        self.publish_log(
+            f"[ZohoUpdater] Moving task {zoho_task_id} for stage {pipeline_stage!r} "
+            f"(target ~{percent}% + matching Zoho status)"
+        )
 
         try:
             if pipeline_stage == "failed" and not comment:
@@ -27,21 +30,22 @@ class ZohoUpdaterAgent(BaseAgent):
             self.publish_log(
                 f"[ZohoUpdater] portal={effective_portal!r} "
                 f"project={effective_project!r} "
-                f"task={zoho_task_id!r} status={zoho_status!r}"
+                f"task={zoho_task_id!r} stage={pipeline_stage!r}"
             )
 
             success = await update_task_status(
                 config=zoho_config,
                 task_id=zoho_task_id,
-                status_name=zoho_status,
+                status_name=percent,
                 comment=comment,
                 db=db,
                 portal_name=portal_name,
                 project_id=project_id,
+                pipeline_stage=pipeline_stage,
             )
 
             if success:
-                confirmed = success if isinstance(success, str) else zoho_status
+                confirmed = success if isinstance(success, str) else percent
                 self.publish_log(f"[ZohoUpdater] ✓ Zoho confirmed status: {confirmed!r}")
                 return AgentResult(success=True, output=f"Updated to {confirmed}")
             else:

@@ -9,14 +9,50 @@ from jose import JWTError, jwt
 from app.config import settings
 from app.database import AsyncSessionLocal
 from app.models.user import User
+from app.models.project import Project
+from app.models.pipeline_run import PipelineRun
 from app.services.redis_service import get_log_buffer
 
 router = APIRouter()
 
 
+async def _user_id_from_token(token: str | None) -> str | None:
+    """Validate a JWT passed as a query parameter (browsers can't set WS headers)."""
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        sub = payload.get("sub")
+        if not sub:
+            return None
+        async with AsyncSessionLocal() as db:
+            user = (await db.execute(select(User).where(User.id == UUID(sub)))).scalar_one_or_none()
+            return str(user.id) if user else None
+    except Exception:
+        return None
+
+
 @router.websocket("/ws/pipeline/{run_id}")
-async def pipeline_websocket(websocket: WebSocket, run_id: str):
+async def pipeline_websocket(websocket: WebSocket, run_id: str, token: str | None = Query(None)):
+    # Authenticate + authorise BEFORE streaming anything: logs can contain source code and paths.
+    user_id = await _user_id_from_token(token)
     await websocket.accept()
+    if not user_id:
+        await websocket.close(code=4001)
+        return
+    try:
+        owns = False
+        async with AsyncSessionLocal() as db:
+            owns = (await db.execute(
+                select(PipelineRun.id)
+                .join(Project, Project.id == PipelineRun.project_id)
+                .where(PipelineRun.id == UUID(run_id), Project.user_id == UUID(user_id))
+            )).scalar_one_or_none() is not None
+    except Exception:
+        owns = False
+    if not owns:
+        await websocket.close(code=4003)
+        return
 
     # 1. Replay buffered logs so late-connecting clients see everything
     buffered = get_log_buffer(run_id)
@@ -55,19 +91,7 @@ async def pipeline_websocket(websocket: WebSocket, run_id: str):
 @router.websocket("/ws/pipelines")
 async def user_pipelines_ws(websocket: WebSocket, token: str = Query(...)):
     """User-level WebSocket: pushes pipeline_update events for all pipelines owned by user."""
-    # Authenticate via query-param token (WebSocket can't send headers)
-    user_id: str | None = None
-    async with AsyncSessionLocal() as db:
-        try:
-            payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-            sub = payload.get("sub")
-            if sub:
-                result = await db.execute(select(User).where(User.id == UUID(sub)))
-                user = result.scalar_one_or_none()
-                if user:
-                    user_id = str(user.id)
-        except (JWTError, Exception):
-            pass
+    user_id = await _user_id_from_token(token)
 
     await websocket.accept()
 

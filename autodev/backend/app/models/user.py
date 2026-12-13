@@ -5,6 +5,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.database import Base
+from app.models.types import EncryptedText
 
 
 class User(Base):
@@ -32,8 +33,8 @@ class ZohoConfig(Base):
     zoho_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     portal_name: Mapped[str] = mapped_column(String(255), nullable=False)
     project_id: Mapped[str] = mapped_column(String(255), nullable=False)
-    access_token: Mapped[str | None] = mapped_column(Text, nullable=True)
-    refresh_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    access_token: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    refresh_token: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     token_expiry: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     api_domain: Mapped[str | None] = mapped_column(String(255), nullable=True)  # e.g. "https://www.zohoapis.in"
     webhook_secret: Mapped[str | None] = mapped_column(String(255), nullable=True)

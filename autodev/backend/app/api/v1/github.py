@@ -17,6 +17,7 @@ from app.dependencies import get_current_user
 from app.models.user import User
 from app.models.git_config import GitConfig
 from app.services import github_service
+from app.services.oauth_state import make_oauth_state, verify_oauth_state
 
 router = APIRouter()
 
@@ -56,12 +57,13 @@ async def get_github_auth_url(
     current_user: User = Depends(get_current_user),
 ):
     """Return the GitHub OAuth authorization URL."""
-    url = github_service.get_github_auth_url()
+    url = github_service.get_github_auth_url(make_oauth_state(current_user.id, "github"))
     return {"url": url}
 
 
 class CallbackRequest(BaseModel):
     code: str
+    state: str | None = None
 
 
 @router.post("/github/auth/callback")
@@ -74,6 +76,8 @@ async def github_callback(
     Exchange authorization code for a GitHub access token,
     fetch user info, and upsert the GitConfig record.
     """
+    verify_oauth_state(body.state, current_user.id, "github")
+
     # Exchange code for token
     token_data = await github_service.exchange_code_for_token(body.code)
     access_token = token_data.get("access_token")

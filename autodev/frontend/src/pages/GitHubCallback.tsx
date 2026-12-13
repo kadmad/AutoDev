@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { githubAuthApi } from '../services/api'
 import { CheckCircle, XCircle, Loader } from 'lucide-react'
@@ -10,9 +10,14 @@ export default function GitHubCallback() {
   const navigate = useNavigate()
   const [state, setState] = useState<State>('loading')
   const [message, setMessage] = useState('')
+  // React.StrictMode runs effects twice in dev; an OAuth code can only be exchanged once.
+  const exchanged = useRef(false)
 
   useEffect(() => {
+    if (exchanged.current) return
+    exchanged.current = true
     const code = searchParams.get('code')
+    const oauthState = searchParams.get('state')
     const error = searchParams.get('error')
 
     if (error) {
@@ -28,7 +33,7 @@ export default function GitHubCallback() {
     }
 
     githubAuthApi
-      .exchangeCode(code)
+      .exchangeCode(code, oauthState)
       .then(() => {
         setState('success')
         setMessage('GitHub connected successfully!')

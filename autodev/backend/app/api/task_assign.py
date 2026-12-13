@@ -18,7 +18,9 @@ from app.database import get_db
 from app.models.user import User, ZohoConfig
 from app.models.project import Project
 from app.models.pipeline_run import PipelineRun
-from app.services.redis_service import enqueue_pipeline
+from app.services.redis_service import enqueue_pipeline, publish_pipeline_event, publish_log
+from app.services.zoho_service import mark_task_in_progress
+from app.services.webhook_auth import require_inbound_auth
 
 router = APIRouter()
 
@@ -174,6 +176,27 @@ async def _handle_task_assign(
                    "Create one at http://localhost:3000/projects/new",
         )
 
+    # Ignore re-deliveries: the same Zoho task already has an unfinished pipeline
+    if task_id:
+        dup = await db.execute(
+            select(PipelineRun).where(
+                PipelineRun.project_id == project.id,
+                PipelineRun.zoho_task_id == task_id,
+                PipelineRun.status.notin_(["completed", "failed", "closed"]),
+            ).limit(1)
+        )
+        existing = dup.scalar_one_or_none()
+        if existing:
+            return {
+                "status": "ignored",
+                "run_id": str(existing.id),
+                "message": (
+                    "This task was imported and is waiting for you to start it in AutoDev."
+                    if existing.status == "imported"
+                    else "A pipeline for this task is already in progress."
+                ),
+            }
+
     # Use explicit task_title if provided, otherwise derive from description
     title = task_title or _extract_title(description)
 
@@ -191,7 +214,26 @@ async def _handle_task_assign(
     await db.commit()
     await db.refresh(run)
 
+    # Mark In Progress in Zoho right when AutoDev picks up the assignment
+    try:
+        confirmed = await mark_task_in_progress(
+            db,
+            user_id=user.id,
+            zoho_task_id=run.zoho_task_id,
+            portal_name=project.zoho_portal_name,
+            project_id=project.zoho_project_id,
+            comment="AutoDev picked up this task — status set to In Progress.",
+        )
+        if confirmed:
+            publish_log(str(run.id), f"[task-assign] Zoho status → {confirmed!r}")
+    except Exception as exc:  # noqa: BLE001
+        publish_log(str(run.id), f"[task-assign] Could not set Zoho In Progress: {exc}")
+
     enqueue_pipeline(str(run.id), str(project.id))
+
+    # Push a real-time event to the user's dashboard WebSocket so the new
+    # pipeline appears instantly without waiting for a poll cycle.
+    publish_pipeline_event(str(user.id), str(run.id), "task_received", "task_received")
 
     return {
         "status": "accepted",
@@ -206,6 +248,8 @@ async def task_assign_post(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
+    require_inbound_auth(request)  # X-AutoDev-Token, or loopback-only when no secret is configured
+
     # Params can come as query string OR body (JSON / form-encoded)
     params = request.query_params
     body: dict = {}

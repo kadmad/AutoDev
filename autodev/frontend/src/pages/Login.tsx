@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { authApi } from '../services/api'
+import { authApi, apiErrorMessage } from '../services/api'
 import { useAuth } from '../context/AuthContext'
 
 export default function Login() {
@@ -19,7 +19,7 @@ export default function Login() {
       saveToken(resp.data.access_token)
       // App.tsx re-renders automatically when token is set → navigates to dashboard
     } catch (err: any) {
-      setError(err.response?.data?.detail || 'Invalid email or password')
+      setError(apiErrorMessage(err, 'Invalid email or password'))
       setLoading(false)
     }
   }

@@ -5,6 +5,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.database import Base
+from app.models.types import EncryptedText
 
 
 class GitConfig(Base):
@@ -16,8 +17,8 @@ class GitConfig(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     provider: Mapped[str] = mapped_column(String(20), nullable=False)  # "github" or "gitlab"
-    access_token: Mapped[str | None] = mapped_column(Text, nullable=True)
-    refresh_token: Mapped[str | None] = mapped_column(Text, nullable=True)   # gitlab only
+    access_token: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    refresh_token: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)   # gitlab only
     token_expiry: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # gitlab only
     token_expired: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     username: Mapped[str | None] = mapped_column(String(255), nullable=True)

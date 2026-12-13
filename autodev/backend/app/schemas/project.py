@@ -8,6 +8,7 @@ class ProjectCreate(BaseModel):
     name: str
     description: Optional[str] = None
     monolithic_dir: Optional[str] = None
+    workspace_file: Optional[str] = None
     frontend_dir: Optional[str] = None
     backend_dir: Optional[str] = None
     frontend_tech: Optional[str] = None
@@ -20,16 +21,25 @@ class ProjectCreate(BaseModel):
     pr_checklist: Optional[List[str]] = None
     git_provider: Optional[str] = None
     repo_full_name: Optional[str] = None
+    # Per-service fields for split-repo projects
+    frontend_repo_full_name: Optional[str] = None
+    backend_repo_full_name: Optional[str] = None
+    frontend_base_branch: Optional[str] = None
+    backend_base_branch: Optional[str] = None
     zoho_portal_name: Optional[str] = None
     zoho_project_id: Optional[str] = None
+    zoho_project_name: Optional[str] = None
     server_start_command: Optional[str] = None
     server_port: Optional[int] = None
+    human_intervention: Optional[bool] = True
+    import_open_tasks: bool = False
 
 
 class ProjectUpdate(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
     monolithic_dir: Optional[str] = None
+    workspace_file: Optional[str] = None
     frontend_dir: Optional[str] = None
     backend_dir: Optional[str] = None
     frontend_tech: Optional[str] = None
@@ -42,10 +52,17 @@ class ProjectUpdate(BaseModel):
     pr_checklist: Optional[List[str]] = None
     git_provider: Optional[str] = None
     repo_full_name: Optional[str] = None
+    frontend_repo_full_name: Optional[str] = None
+    backend_repo_full_name: Optional[str] = None
+    frontend_base_branch: Optional[str] = None
+    backend_base_branch: Optional[str] = None
     zoho_portal_name: Optional[str] = None
     zoho_project_id: Optional[str] = None
+    zoho_project_name: Optional[str] = None
     server_start_command: Optional[str] = None
     server_port: Optional[int] = None
+    human_intervention: Optional[bool] = None
+    import_open_tasks: Optional[bool] = None
 
 
 class ProjectResponse(BaseModel):
@@ -54,6 +71,7 @@ class ProjectResponse(BaseModel):
     name: str
     description: Optional[str]
     monolithic_dir: Optional[str]
+    workspace_file: Optional[str] = None
     frontend_dir: Optional[str]
     backend_dir: Optional[str]
     frontend_tech: Optional[str]
@@ -65,10 +83,17 @@ class ProjectResponse(BaseModel):
     pr_checklist: Optional[List[str]]
     git_provider: Optional[str]
     repo_full_name: Optional[str]
+    frontend_repo_full_name: Optional[str] = None
+    backend_repo_full_name: Optional[str] = None
+    frontend_base_branch: Optional[str] = None
+    backend_base_branch: Optional[str] = None
     zoho_portal_name: Optional[str]
     zoho_project_id: Optional[str]
+    zoho_project_name: Optional[str] = None
     server_start_command: Optional[str]
     server_port: Optional[int]
+    human_intervention: bool = True
+    import_open_tasks: bool = False
     created_at: datetime
     updated_at: datetime
 

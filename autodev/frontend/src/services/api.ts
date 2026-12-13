@@ -25,16 +25,38 @@ api.interceptors.request.use((config) => {
   return config
 })
 
+// Endpoints where a 401 means "wrong credentials", not "session expired" — the page must stay
+// put so the error message can be shown (a redirect/reload would wipe it).
+const AUTH_ENDPOINTS = ['/login', '/setup']
+
 api.interceptors.response.use(
   (r) => r,
   (err) => {
-    if (err.response?.status === 401) {
+    const url: string = err.config?.url ?? ''
+    const isAuthCall = AUTH_ENDPOINTS.some((p) => url === p || url.endsWith(p))
+    if (err.response?.status === 401 && !isAuthCall) {
       localStorage.removeItem('autodev_token')
-      window.location.href = '/login'
+      if (window.location.pathname !== '/login') window.location.href = '/login'
     }
     return Promise.reject(err)
   }
 )
+
+/** Turn an axios/FastAPI error into a string that is always safe to render. */
+export function apiErrorMessage(err: any, fallback: string): string {
+  const detail = err?.response?.data?.detail
+  if (typeof detail === 'string' && detail) return detail
+  if (Array.isArray(detail) && detail.length) {
+    // FastAPI validation errors: [{ loc: [...], msg: '...' }]
+    return detail
+      .map((d: any) => {
+        const field = Array.isArray(d?.loc) ? d.loc[d.loc.length - 1] : ''
+        return field ? `${field}: ${d?.msg ?? 'invalid'}` : String(d?.msg ?? 'invalid')
+      })
+      .join('; ')
+  }
+  return fallback
+}
 
 // ---------- Types ----------
 
@@ -51,6 +73,7 @@ export interface Project {
   name: string
   description?: string
   monolithic_dir?: string | null
+  workspace_file?: string | null
   frontend_dir?: string
   backend_dir?: string
   frontend_tech?: string
@@ -62,13 +85,36 @@ export interface Project {
   pr_checklist?: string[]
   git_provider?: string | null
   repo_full_name?: string | null
+  frontend_repo_full_name?: string | null
+  backend_repo_full_name?: string | null
+  frontend_base_branch?: string | null
+  backend_base_branch?: string | null
   zoho_portal_name?: string | null
   zoho_project_id?: string | null
   zoho_project_name?: string | null
   server_start_command?: string | null
   server_port?: number | null
+  human_intervention?: boolean
+  import_open_tasks?: boolean
   created_at: string
   updated_at: string
+}
+
+export interface WorkspaceRepo {
+  name: string
+  path: string
+  folders: string[]
+  remote_url?: string | null
+  https_url?: string | null
+  provider?: string | null
+  repo_full_name?: string | null
+  default_branch?: string | null
+}
+
+export interface WorkspacePreview {
+  root: string | null
+  warnings: string[]
+  repos: WorkspaceRepo[]
 }
 
 export interface GitConfig {
@@ -93,6 +139,9 @@ export interface PipelineRun {
   feature_branch?: string
   error_message?: string
   archived?: boolean
+  human_intervention?: boolean
+  server_port?: number | null
+  test_server_url?: string | null
   created_at: string
   updated_at: string
   plans?: Plan[]
@@ -117,8 +166,20 @@ export interface TestScenario {
   name: string
   steps?: string
   expected?: string
-  status: 'pending' | 'passed' | 'failed'
-  type?: 'playwright' | 'manual'
+  status: 'pending' | 'passed' | 'failed' | 'skipped'
+  type?: 'playwright' | 'manual' | 'api'
+  // API test specific (type === 'api')
+  method?: string
+  url?: string
+  body?: string
+  expected_status?: number
+  db_database?: string
+  db_collection?: string
+  db_query?: string
+  db_expected_fields?: string
+  actual_status?: number
+  actual_response?: string
+  db_actual?: string
 }
 
 export interface TestResult {
@@ -144,6 +205,8 @@ export interface MergeRequest {
   source_branch?: string
   target_branch?: string
   status: string
+  repo_type?: 'monolithic' | 'frontend' | 'backend' | 'workspace'
+  repo_name?: string | null
   created_at: string
 }
 
@@ -155,6 +218,7 @@ export interface AgentRun {
   completed_at?: string
   exit_code?: number
   error?: string
+  claude_session_id?: string
 }
 
 // ---------- API calls ----------
@@ -179,15 +243,26 @@ export const authApi = {
 
 export const zohoAuthApi = {
   getAuthUrl: () => api.get<{ url: string }>('/zoho/auth/url'),
-  exchangeCode: (code: string) => api.post<{ status: string; zoho: ZohoStatus }>('/zoho/auth/callback', { code }),
+  exchangeCode: (code: string, state?: string | null, accountsServer?: string | null) =>
+    api.post<{ status: string; zoho: ZohoStatus }>('/zoho/auth/callback', {
+      code,
+      state: state ?? undefined,
+      accounts_server: accountsServer ?? undefined,
+    }),
   getStatus: () => api.get<ZohoStatus>('/zoho/auth/status'),
   listPortals: () => api.get<{ id: string; name: string; display: string }[]>('/zoho/portals'),
   listProjects: (portal: string) => api.get<{ id: string; name: string }[]>(`/zoho/portals/${portal}/projects`),
+  resolveProjectUrl: (url: string) =>
+    api.post<{ portal: string; project_id: string; project_name: string | null; url: string }>(
+      '/zoho/resolve-project-url',
+      { url },
+    ),
 }
 
 export const githubAuthApi = {
   getAuthUrl: () => api.get<{ url: string }>('/github/auth/url'),
-  exchangeCode: (code: string) => api.post<{ status: string; git: GitConfig }>('/github/auth/callback', { code }),
+  exchangeCode: (code: string, state?: string | null) =>
+    api.post<{ status: string; git: GitConfig }>('/github/auth/callback', { code, state: state ?? undefined }),
   getStatus: () => api.get<GitConfig>('/github/auth/status'),
   listRepos: () => api.get<{ full_name: string; name: string; private: boolean; default_branch: string }[]>('/github/repos'),
 }
@@ -206,19 +281,37 @@ export const projectApi = {
   update: (id: string, data: object) => api.put<Project>(`/projects/${id}`, data),
   delete: (id: string) => api.delete(`/projects/${id}`),
   techStacks: () => api.get('/projects/tech-stacks'),
+  previewWorkspace: (path: string) => api.post<WorkspacePreview>('/projects/workspace/preview', { path }),
+  getWorkspace: (id: string) => api.get<WorkspacePreview>(`/projects/${id}/workspace`),
+}
+
+export interface ImportOpenResult {
+  found: number
+  imported: number
+  skipped_existing: number
+  warnings: string[]
 }
 
 export const pipelineApi = {
   list: (archived = false) => api.get<PipelineRun[]>('/pipelines', { params: { archived } }),
   get: (runId: string) => api.get<PipelineRun>(`/pipelines/${runId}`),
   trigger: (data: object) => api.post<PipelineRun>('/pipelines/trigger', data),
+  importOpen: (projectId: string) =>
+    api.post<ImportOpenResult>('/pipelines/import-open', { project_id: projectId }, { timeout: 60_000 }),
+  importUrl: (projectId: string, url: string) =>
+    api.post<PipelineRun>('/pipelines/import-url', { project_id: projectId, url }),
+  start: (runId: string) => api.post<PipelineRun>(`/pipelines/${runId}/start`),
   cancel: (runId: string) => api.post(`/pipelines/${runId}/cancel`),
-  resume: (runId: string) => api.post(`/pipelines/${runId}/resume`),
+  resume: (runId: string, fromState?: string) =>
+    api.post(`/pipelines/${runId}/resume`, { from_state: fromState || 'planning' }),
+  continuePipeline: (runId: string) =>
+    api.post<{ status: string; stage: string }>(`/pipelines/${runId}/continue`),
   logs: (runId: string) => api.get(`/pipelines/${runId}/logs`),
 
   getPlan: (runId: string) => api.get<Plan>(`/pipelines/${runId}/plan`),
   approvePlan: (runId: string, data?: object) => api.post(`/pipelines/${runId}/plan/approve`, data || {}),
   replan: (runId: string, feedback: string) => api.post(`/pipelines/${runId}/plan/replan`, { feedback }),
+  refinePlan: (runId: string, instructions: string) => api.post<Plan>(`/pipelines/${runId}/plan/refine`, { instructions }),
 
   getTests: (runId: string) => api.get<TestResult>(`/pipelines/${runId}/tests`),
   updateScenarios: (runId: string, scenarios: TestScenario[]) =>
@@ -233,12 +326,26 @@ export const pipelineApi = {
       { scenario_ids: scenarioIds },
       { timeout: 660_000 },  // 11 min — server start (5s) + 10 min test timeout
     ),
+  stopPlaywright: (runId: string) =>
+    api.post<{ stopped: boolean; pid: number | null }>(`/pipelines/${runId}/tests/stop-playwright`),
+
+  testServerStatus: (runId: string) =>
+    api.get<{ running: boolean; url: string | null; configured: boolean }>(`/pipelines/${runId}/test-server/status`),
+  startTestServer: (runId: string) =>
+    api.post<{ running: boolean; url: string; error?: string; log_tail?: string }>(`/pipelines/${runId}/test-server/start`),
+  stopTestServer: (runId: string) =>
+    api.post<{ running: boolean }>(`/pipelines/${runId}/test-server/stop`),
 
   getMR: (runId: string) => api.get<MergeRequest>(`/pipelines/${runId}/mr`),
-  confirmMerge: (runId: string) => api.post(`/pipelines/${runId}/mr/confirm-merge`),
+  confirmMerge: (runId: string, mrId?: string) =>
+    api.post<{ status: string; all_merged: boolean; remaining?: number }>(
+      `/pipelines/${runId}/mr/confirm-merge`,
+      mrId ? { mr_id: mrId } : {},
+    ),
   deletePipeline: (runId: string) => api.delete(`/pipelines/${runId}`),
   bulkDelete: (opts: { run_ids?: string[]; statuses?: string[] }) =>
     api.post<{ deleted: number }>('/pipelines/bulk-delete', opts),
+  toggleHumanIntervention: (runId: string) => api.patch<{ human_intervention: boolean }>(`/pipelines/${runId}/human-intervention`),
   archivePipeline: (runId: string) => api.post(`/pipelines/${runId}/archive`),
   unarchivePipeline: (runId: string) => api.post(`/pipelines/${runId}/unarchive`),
   bulkArchive: (run_ids?: string[]) =>
@@ -251,6 +358,35 @@ export interface DiffFile {
   path: string
   additions: number
   deletions: number
+}
+
+export interface ClaudeFile {
+  path: string
+  content: string
+  type: string
+  description: string
+}
+
+export const claudeSetupApi = {
+  listFiles: (projectId: string, repoDir: string) =>
+    api.get<ClaudeFile[]>(`/projects/${projectId}/claude-setup/files`, { params: { repo_dir: repoDir } }),
+  generate: (projectId: string, repoDir: string, tech: string) =>
+    api.post<{ status: string }>(`/projects/${projectId}/claude-setup/generate`, { repo_dir: repoDir, tech }),
+  getStatus: (projectId: string, repoDir: string) =>
+    api.get<{ status: string; error: string | null; files: ClaudeFile[] }>(
+      `/projects/${projectId}/claude-setup/status`,
+      { params: { repo_dir: repoDir } },
+    ),
+  updateFile: (projectId: string, repoDir: string, path: string, content: string) =>
+    api.put<ClaudeFile>(`/projects/${projectId}/claude-setup/file`, { repo_dir: repoDir, path, content }),
+  deleteFile: (projectId: string, repoDir: string, path: string) =>
+    api.delete<{ deleted: string }>(`/projects/${projectId}/claude-setup/file`, { params: { repo_dir: repoDir, path } }),
+  refineFile: (projectId: string, repoDir: string, path: string, currentContent: string, instructions: string, tech: string) =>
+    api.post<ClaudeFile>(`/projects/${projectId}/claude-setup/refine`, {
+      repo_dir: repoDir, path, current_content: currentContent, instructions, tech,
+    }, { timeout: 90_000 }),
+  push: (projectId: string, repoDir: string, paths: string[]) =>
+    api.post<{ branch: string; message: string; pr_url: string | null }>(`/projects/${projectId}/claude-setup/push`, { repo_dir: repoDir, paths }),
 }
 
 export default api

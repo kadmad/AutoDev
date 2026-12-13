@@ -1,10 +1,11 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useParams, Link } from 'react-router-dom'
-import { ArrowLeft, ExternalLink, Square, RefreshCw, ChevronDown, ChevronUp, X } from 'lucide-react'
+import { ArrowLeft, ExternalLink, Square, RefreshCw, ChevronDown, ChevronUp, X, GitMerge, ChevronRight, Zap } from 'lucide-react'
 import { pipelineApi, PipelineRun, Plan, TestResult as TR, MergeRequest, DiffFile } from '../services/api'
 import { fmtTime } from '../utils/time'
 import PipelineStages from '../components/PipelineStages'
 import StatusBadge from '../components/StatusBadge'
+import TaskNumberBadge from '../components/TaskNumberBadge'
 import LogStream from '../components/LogStream'
 import PlanReview from './PlanReview'
 import TestResults from './TestResults'
@@ -20,6 +21,14 @@ const STAGE_LABELS: Record<string, string> = {
   pr_open: 'PR Open',
   completed: 'Completed',
 }
+
+// Stage ordering — used to determine which restart options are valid
+const STAGE_ORDER = [
+  'task_received', 'planning', 'plan_review',
+  'developing', 'testing', 'test_review',
+  'creating_mr', 'pr_open', 'mr_open', 'completed',
+]
+function stageIdx(s: string) { return STAGE_ORDER.indexOf(s) }
 const PLAN_STAGES = ['planning', 'plan_review']
 const TEST_STAGES = ['testing']
 const MR_STAGES = ['creating_mr', 'pr_open']
@@ -27,8 +36,16 @@ const MR_STAGES = ['creating_mr', 'pr_open']
 // Stages where the pipeline is actively processing (show Stop button)
 const ACTIVE_STATUSES = ['task_received', 'planning', 'developing', 'creating_mr']
 // Stages where a human must take action (gate stages)
-const GATE_STATUSES = ['plan_review', 'testing']
+const GATE_STATUSES = ['plan_review', 'testing', 'pr_open', 'mr_open']
 const TERMINAL_STATUSES = ['completed', 'failed', 'closed']
+
+function parseTokenExhaustion(errorMessage?: string | null): { stage: string; retryHint: string | null } | null {
+  if (!errorMessage) return null
+  const m = errorMessage.match(/\[TOKEN_EXHAUSTED:([^\]]+)\]/)
+  if (!m) return null
+  const retryMatch = errorMessage.match(/Try again in ([^.]+)\./i)
+  return { stage: m[1], retryHint: retryMatch ? retryMatch[1] : null }
+}
 
 export default function PipelineDetail() {
   const { runId } = useParams<{ runId: string }>()
@@ -38,13 +55,24 @@ export default function PipelineDetail() {
   const [mr, setMR] = useState<MergeRequest | null>(null)
   const [loading, setLoading] = useState(true)
   const [stopping, setStopping] = useState(false)
+  const [starting, setStarting] = useState(false)
   const [resuming, setResuming] = useState(false)
+  const [continuing, setContinuing] = useState(false)
+  const [resumeDropdownOpen, setResumeDropdownOpen] = useState(false)
+  const [resumeError, setResumeError] = useState<string | null>(null)
+  const [confirming, setConfirming] = useState(false)
+  const [confirmingMrId, setConfirmingMrId] = useState<string | null>(null)
+  const resumeDropdownRef = useRef<HTMLDivElement>(null)
+  const [togglingHI, setTogglingHI] = useState(false)
   const [planExpanded, setPlanExpanded] = useState(false)
   const [selectedStage, setSelectedStage] = useState<string | null>(null)
   const [descExpanded, setDescExpanded] = useState(false)
   const [diffFiles, setDiffFiles] = useState<DiffFile[]>([])
   const [diffSummary, setDiffSummary] = useState('')
   const [diffExpanded, setDiffExpanded] = useState(true)
+  // Real-time per-scenario Playwright status overrides (from WebSocket stream)
+  const [scenarioOverrides, setScenarioOverrides] = useState<Record<string, string>>({})
+  const [stoppingPlaywright, setStoppingPlaywright] = useState(false)
 
   const fetchRun = useCallback(async () => {
     if (!runId) return
@@ -60,6 +88,26 @@ export default function PipelineDetail() {
     } finally {
       setLoading(false)
     }
+  }, [runId])
+
+  // Parse real-time scenario status updates from the WebSocket log stream
+  const handleLogMessage = useCallback((data: { type: string; line?: string }) => {
+    if (data.type === 'log' && data.line?.startsWith('__SCENARIO_STATUS__ ')) {
+      const parts = data.line.split(' ')
+      if (parts.length === 3) {
+        const [, id, status] = parts
+        setScenarioOverrides((prev) => ({ ...prev, [id]: status }))
+      }
+    }
+  }, [])
+
+  const handleStopPlaywright = useCallback(async () => {
+    if (!runId) return
+    setStoppingPlaywright(true)
+    try {
+      await pipelineApi.stopPlaywright(runId)
+    } catch { /* ignore — process may have already ended */ }
+    finally { setStoppingPlaywright(false) }
   }, [runId])
 
   useEffect(() => {
@@ -81,6 +129,17 @@ export default function PipelineDetail() {
     }
   }, [run?.status, run?.id])
 
+  const handleStart = async () => {
+    if (!runId) return
+    setStarting(true)
+    try {
+      await pipelineApi.start(runId)
+      await fetchRun()
+    } finally {
+      setStarting(false)
+    }
+  }
+
   const handleStop = async () => {
     if (!runId) return
     setStopping(true)
@@ -92,14 +151,69 @@ export default function PipelineDetail() {
     }
   }
 
-  const handleResume = async () => {
+  // Close dropdown on outside click
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (resumeDropdownRef.current && !resumeDropdownRef.current.contains(e.target as Node)) {
+        setResumeDropdownOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handler)
+    return () => document.removeEventListener('mousedown', handler)
+  }, [])
+
+  const handleResume = async (fromState: string) => {
     if (!runId) return
     setResuming(true)
+    setResumeDropdownOpen(false)
+    setResumeError(null)
     try {
-      await pipelineApi.resume(runId)
+      await pipelineApi.resume(runId, fromState)
       await fetchRun()
+    } catch (e: any) {
+      const msg = e?.response?.data?.detail || 'Failed to restart pipeline'
+      setResumeError(msg)
     } finally {
       setResuming(false)
+    }
+  }
+
+  const handleContinue = async () => {
+    if (!runId) return
+    setContinuing(true)
+    setResumeError(null)
+    try {
+      await pipelineApi.continuePipeline(runId)
+      await fetchRun()
+    } catch (e: any) {
+      const msg = e?.response?.data?.detail || 'Failed to resume pipeline'
+      setResumeError(msg)
+    } finally {
+      setContinuing(false)
+    }
+  }
+
+  const handleConfirmMerge = async (mrId?: string) => {
+    if (!runId) return
+    if (mrId) setConfirmingMrId(mrId)
+    else setConfirming(true)
+    try {
+      await pipelineApi.confirmMerge(runId, mrId)
+      await fetchRun()
+    } finally {
+      setConfirming(false)
+      setConfirmingMrId(null)
+    }
+  }
+
+  const handleToggleHI = async () => {
+    if (!runId) return
+    setTogglingHI(true)
+    try {
+      const resp = await pipelineApi.toggleHumanIntervention(runId)
+      setRun((prev) => prev ? { ...prev, human_intervention: resp.data.human_intervention } : prev)
+    } finally {
+      setTogglingHI(false)
     }
   }
 
@@ -109,6 +223,17 @@ export default function PipelineDetail() {
   const isActive = ACTIVE_STATUSES.includes(run.status)
   const isGate = GATE_STATUSES.includes(run.status)
   const isTerminal = TERMINAL_STATUSES.includes(run.status)
+
+  // Determine which "Restart from" options are valid based on how far the pipeline progressed.
+  // Only show stages the pipeline has actually REACHED — never show future stages.
+  const hasCompletedPlan = run.plans?.some(p => p.content && p.content.trim().length > 50) ?? false
+  const hasDeveloperAgent = run.agent_runs?.some(a =>
+    ['backend_dev', 'frontend_dev', 'monolithic_dev'].includes(a.agent_type)
+  ) ?? false
+  // Also check stage index as a fallback (covers cases where agent_runs were cleared)
+  const currentStageIdx = stageIdx(run.current_stage || run.status)
+  const canRedevelop = hasCompletedPlan || currentStageIdx >= stageIdx('developing')
+  const canRetest = (hasDeveloperAgent || currentStageIdx >= stageIdx('testing')) && canRedevelop
 
   return (
     <div className="max-w-4xl">
@@ -124,10 +249,23 @@ export default function PipelineDetail() {
             </h1>
             <div className="flex items-center gap-2 mt-1 flex-wrap">
               <StatusBadge status={run.status} />
+              {/* Human Intervention toggle */}
+              {!isTerminal && (
+                <button
+                  onClick={handleToggleHI}
+                  disabled={togglingHI}
+                  title={run.human_intervention !== false ? 'Human intervention ON — click to switch to auto mode' : 'Auto mode — click to require human approval'}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium transition-colors disabled:opacity-40 ${
+                    run.human_intervention !== false
+                      ? 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                      : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                  }`}
+                >
+                  {run.human_intervention !== false ? '👤 Manual' : '⚡ Auto'}
+                </button>
+              )}
               {run.zoho_task_number && (
-                <span className="inline-flex items-center rounded-full bg-blue-50 border border-blue-200 px-2 py-0.5 text-xs font-mono font-medium text-blue-700">
-                  #{run.zoho_task_number}
-                </span>
+                <TaskNumberBadge number={run.zoho_task_number} />
               )}
               {run.zoho_task_id && (
                 <span className="text-xs text-gray-400">ID: {run.zoho_task_id}</span>
@@ -169,17 +307,126 @@ export default function PipelineDetail() {
             </button>
           )}
           {run.status === 'failed' && (
-            <button
-              onClick={handleResume}
-              disabled={resuming}
-              className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-sm text-blue-700 hover:bg-blue-100 disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${resuming ? 'animate-spin' : ''}`} />
-              {resuming ? 'Restarting...' : 'Restart'}
-            </button>
+            <>
+              {/* Resume — re-enqueue from current stage without clearing any data */}
+              <button
+                onClick={handleContinue}
+                disabled={continuing}
+                title="Resume from where it stopped — keeps all existing plan, code and test data"
+                className="flex items-center gap-1.5 rounded-lg border border-green-200 bg-green-50 px-3 py-1.5 text-sm text-green-700 hover:bg-green-100 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${continuing ? 'animate-spin' : ''}`} />
+                {continuing ? 'Resuming...' : 'Resume'}
+              </button>
+
+              {/* Restart ▼ — choose a stage to restart from (clears data from that point) */}
+              <div className="relative" ref={resumeDropdownRef}>
+                <button
+                  onClick={() => { setResumeDropdownOpen(o => !o); setResumeError(null) }}
+                  disabled={resuming}
+                  className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-sm text-blue-700 hover:bg-blue-100 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${resuming ? 'animate-spin' : ''}`} />
+                  {resuming ? 'Restarting...' : 'Restart'}
+                  <ChevronRight className={`h-3 w-3 transition-transform ${resumeDropdownOpen ? 'rotate-90' : ''}`} />
+                </button>
+                {resumeDropdownOpen && (
+                  <div className="absolute right-0 top-full mt-1 w-80 rounded-xl border border-gray-200 bg-white shadow-lg z-50 overflow-hidden">
+                    <div className="px-4 py-2.5 bg-gray-50 border-b border-gray-100">
+                      <p className="text-xs font-semibold text-gray-600 uppercase tracking-wide">Restart from stage</p>
+                      <p className="text-xs text-gray-400 mt-0.5">Clears data from the chosen stage onward</p>
+                    </div>
+
+                    {/* Option 1: Re-plan — always available */}
+                    <button
+                      onClick={() => handleResume('planning')}
+                      className="w-full text-left px-4 py-3 hover:bg-blue-50 border-b border-gray-100 group"
+                    >
+                      <div className="flex items-start gap-2">
+                        <span className="mt-0.5 h-5 w-5 rounded-full bg-gray-200 text-gray-600 text-xs font-bold flex items-center justify-center shrink-0 group-hover:bg-blue-200 group-hover:text-blue-700">1</span>
+                        <div>
+                          <p className="text-sm font-medium text-gray-800">Re-plan</p>
+                          <p className="text-xs text-gray-500 mt-0.5">Start fresh — clears plan, code, tests and MR</p>
+                        </div>
+                      </div>
+                    </button>
+
+                    {/* Option 2: Re-develop — only if planning was completed */}
+                    {canRedevelop ? (
+                      <button
+                        onClick={() => handleResume('developing')}
+                        className="w-full text-left px-4 py-3 hover:bg-blue-50 border-b border-gray-100 group"
+                      >
+                        <div className="flex items-start gap-2">
+                          <span className="mt-0.5 h-5 w-5 rounded-full bg-gray-200 text-gray-600 text-xs font-bold flex items-center justify-center shrink-0 group-hover:bg-blue-200 group-hover:text-blue-700">2</span>
+                          <div>
+                            <p className="text-sm font-medium text-gray-800">Re-develop</p>
+                            <p className="text-xs text-gray-500 mt-0.5">Keep the plan — re-run code, tests and MR</p>
+                          </div>
+                        </div>
+                      </button>
+                    ) : (
+                      <div className="px-4 py-3 border-b border-gray-100 opacity-35 cursor-not-allowed" title="Planning hasn't completed yet">
+                        <div className="flex items-start gap-2">
+                          <span className="mt-0.5 h-5 w-5 rounded-full bg-gray-100 text-gray-400 text-xs font-bold flex items-center justify-center shrink-0">2</span>
+                          <div>
+                            <p className="text-sm font-medium text-gray-400">Re-develop</p>
+                            <p className="text-xs text-gray-400 mt-0.5">Planning hasn't completed — no plan to use</p>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Option 3: Re-test — only if development was completed */}
+                    {canRetest ? (
+                      <button
+                        onClick={() => handleResume('testing')}
+                        className="w-full text-left px-4 py-3 hover:bg-blue-50 group"
+                      >
+                        <div className="flex items-start gap-2">
+                          <span className="mt-0.5 h-5 w-5 rounded-full bg-gray-200 text-gray-600 text-xs font-bold flex items-center justify-center shrink-0 group-hover:bg-blue-200 group-hover:text-blue-700">3</span>
+                          <div>
+                            <p className="text-sm font-medium text-gray-800">Re-test</p>
+                            <p className="text-xs text-gray-500 mt-0.5">Keep plan + code — re-run tests and MR only</p>
+                          </div>
+                        </div>
+                      </button>
+                    ) : (
+                      <div className="px-4 py-3 opacity-35 cursor-not-allowed" title="Development hasn't completed yet">
+                        <div className="flex items-start gap-2">
+                          <span className="mt-0.5 h-5 w-5 rounded-full bg-gray-100 text-gray-400 text-xs font-bold flex items-center justify-center shrink-0">3</span>
+                          <div>
+                            <p className="text-sm font-medium text-gray-400">Re-test</p>
+                            <p className="text-xs text-gray-400 mt-0.5">Development hasn't completed — no code to test</p>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
           )}
         </div>
       </div>
+
+      {run.status === 'imported' && (
+        <div className="rounded-xl border border-violet-200 bg-violet-50 p-4 mb-4 flex items-center justify-between gap-4">
+          <div className="text-sm text-violet-900">
+            <div className="font-medium">Imported from Zoho — not started</div>
+            <div className="text-xs text-violet-700 mt-0.5">
+              Read the task below. Nothing runs until you start it; planning begins first and pauses for your approval.
+            </div>
+          </div>
+          <button
+            onClick={handleStart}
+            disabled={starting}
+            className="shrink-0 rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-700 disabled:opacity-50"
+          >
+            {starting ? 'Starting…' : 'Start pipeline'}
+          </button>
+        </div>
+      )}
 
       {/* Stage tracker */}
       <div className="rounded-xl border bg-white p-5 mb-4">
@@ -213,7 +460,11 @@ export default function PipelineDetail() {
             ) : PLAN_STAGES.includes(selectedStage) && !plan ? (
               <p className="text-sm text-gray-500">No plan available for this stage.</p>
             ) : TEST_STAGES.includes(selectedStage) && testResult ? (
-              <TestResults runId={runId} result={testResult} onAction={fetchRun} readOnly />
+              <TestResults runId={runId} result={testResult} onAction={fetchRun} readOnly
+                appBaseUrl={run.server_port ? `http://localhost:${run.server_port}` : undefined}
+                testServerUrl={run.test_server_url ?? undefined}
+                pipelineStatus={run.status}
+                scenarioOverrides={scenarioOverrides} />
             ) : TEST_STAGES.includes(selectedStage) && !testResult ? (
               <p className="text-sm text-gray-500">No test results available for this stage.</p>
             ) : MR_STAGES.includes(selectedStage) && mr ? (
@@ -243,10 +494,69 @@ export default function PipelineDetail() {
         </div>
       )}
 
-      {/* Error */}
-      {run.status === 'failed' && run.error_message && (
+      {/* Token exhaustion banner */}
+      {run.status === 'failed' && (() => {
+        const te = parseTokenExhaustion(run.error_message)
+        if (!te) return null
+        const stageLabel = STAGE_LABELS[te.stage] || te.stage
+        const restartLabel = te.stage === 'planning' ? 'Re-plan' : 'Re-develop'
+        // Find the latest agent run with a session_id
+        const lastSessionRun = run.agent_runs
+          ?.filter(a => a.claude_session_id)
+          .sort((a, b) => (b.started_at || '').localeCompare(a.started_at || ''))
+          [0]
+        return (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 mb-4">
+            <div className="flex items-start gap-3">
+              <Zap className="h-5 w-5 text-amber-500 mt-0.5 shrink-0" />
+              <div className="flex-1">
+                <p className="text-sm font-semibold text-amber-800">
+                  Claude token / rate limit reached
+                </p>
+                <p className="text-sm text-amber-700 mt-1">
+                  The pipeline paused during <strong>{stageLabel}</strong> because Claude hit a token or rate limit.
+                </p>
+                {te.retryHint ? (
+                  <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-amber-100 border border-amber-300 px-3 py-1.5">
+                    <span className="text-sm font-semibold text-amber-900">⏱ Try again in {te.retryHint}</span>
+                  </div>
+                ) : (
+                  <p className="text-sm text-amber-700 mt-1">
+                    Wait a few minutes for your token budget to reset, then click <strong>Resume</strong> to continue from where it left off
+                    {lastSessionRun ? ' (session saved — Claude will pick up where it stopped)' : ''}.
+                    Or use <strong>Restart → {restartLabel}</strong> to start that stage fresh.
+                  </p>
+                )}
+                {te.retryHint && (
+                  <p className="text-xs text-amber-700 mt-2">
+                    After waiting, click <strong>Resume</strong> to continue from where it stopped
+                    {lastSessionRun ? ' (session saved)' : ''}, or <strong>Restart → {restartLabel}</strong> to start fresh.
+                  </p>
+                )}
+                {lastSessionRun && (
+                  <p className="text-xs text-amber-600 mt-2 font-mono">
+                    Session: {lastSessionRun.claude_session_id}
+                    <span className="ml-2 text-amber-500 font-sans">(saved — will be resumed automatically)</span>
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
+      {/* Generic error */}
+      {run.status === 'failed' && run.error_message && !parseTokenExhaustion(run.error_message) && (
         <div className="rounded-xl border border-red-200 bg-red-50 p-4 mb-4 text-sm text-red-700">
           <strong>Failed:</strong> {run.error_message}
+        </div>
+      )}
+      {resumeError && (
+        <div className="rounded-xl border border-orange-200 bg-orange-50 p-4 mb-4 text-sm text-orange-700 flex items-center justify-between">
+          <span><strong>Error:</strong> {resumeError}</span>
+          <button onClick={() => setResumeError(null)} className="ml-3 text-orange-400 hover:text-orange-600">
+            <X className="h-4 w-4" />
+          </button>
         </div>
       )}
 
@@ -315,7 +625,13 @@ export default function PipelineDetail() {
       {run.status === 'testing' && (
         <div className="mb-4">
           {testResult ? (
-            <TestResults runId={runId} result={testResult} onAction={fetchRun} />
+            <TestResults runId={runId} result={testResult} onAction={fetchRun}
+              appBaseUrl={run.server_port ? `http://localhost:${run.server_port}` : undefined}
+              testServerUrl={run.test_server_url ?? undefined}
+              pipelineStatus={run.status}
+              scenarioOverrides={scenarioOverrides}
+              onStopPlaywright={handleStopPlaywright}
+              stoppingPlaywright={stoppingPlaywright} />
           ) : (
             <div className="rounded-xl border bg-white p-5">
               <div className="flex items-center gap-3">
@@ -331,27 +647,131 @@ export default function PipelineDetail() {
       )}
 
 
-      {/* PR link — shown once the MR exists (creating_mr, completed, closed) */}
-      {mr?.mr_url && (
-        <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-4 mb-4 flex items-center justify-between gap-3">
-          <div className="text-sm">
-            <span className="font-medium text-indigo-800">Pull Request</span>
-            {mr.source_branch && (
-              <span className="ml-2 text-xs text-indigo-500">
-                <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-100">{mr.source_branch}</code>
-                {mr.target_branch && <> → <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-100">{mr.target_branch}</code></>}
-              </span>
-            )}
+      {/* PR Open gate — waiting for merge confirmation (single or dual repo) */}
+      {(run.status === 'pr_open' || run.status === 'mr_open') && run.merge_requests && run.merge_requests.length > 0 && (
+        <div className="mb-4 space-y-3">
+          {/* Header */}
+          <div className="flex items-center gap-2 px-1">
+            <GitMerge className="h-4 w-4 text-indigo-500" />
+            <span className="text-sm font-semibold text-indigo-900">
+              {run.merge_requests.length > 1
+                ? `${run.merge_requests.length} Pull Requests Open`
+                : 'Pull Request Open'}
+            </span>
+            <span className="text-xs text-indigo-500">
+              — Once merged on GitHub/GitLab, click <strong>Mark as Merged</strong>
+            </span>
           </div>
-          <a
-            href={mr.mr_url}
-            target="_blank"
-            rel="noreferrer"
-            className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 shrink-0"
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-            Open PR
-          </a>
+
+          {run.merge_requests.map((mr) => {
+            const isMerged = mr.status === 'merged' || mr.status === 'closed'
+            const isConfirming = confirmingMrId === mr.id
+            const repoLabel = mr.repo_type === 'workspace' ? `📦 ${mr.repo_name ?? 'Repository'}`
+              : mr.repo_type === 'backend' ? '⚙ Backend'
+              : mr.repo_type === 'frontend' ? '⬡ Frontend'
+              : null
+            return (
+              <div
+                key={mr.id}
+                className={`rounded-xl border p-4 ${
+                  isMerged
+                    ? 'border-green-200 bg-green-50'
+                    : 'border-indigo-200 bg-indigo-50'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-4">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <GitMerge className={`h-4 w-4 mt-0.5 shrink-0 ${isMerged ? 'text-green-500' : 'text-indigo-500'}`} />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {repoLabel && (
+                          <span className={`text-xs font-semibold px-1.5 py-0.5 rounded border ${
+                            mr.repo_type === 'backend'
+                              ? 'bg-orange-50 border-orange-200 text-orange-700'
+                              : mr.repo_type === 'workspace'
+                              ? 'bg-violet-50 border-violet-200 text-violet-700'
+                              : 'bg-blue-50 border-blue-200 text-blue-700'
+                          }`}>{repoLabel}</span>
+                        )}
+                        {mr.title && (
+                          <span className="text-sm font-medium text-gray-800 truncate">{mr.title}</span>
+                        )}
+                        {isMerged && (
+                          <span className="text-xs bg-green-100 text-green-700 border border-green-200 rounded-full px-2 py-0.5 font-medium">
+                            ✓ Merged
+                          </span>
+                        )}
+                      </div>
+                      {mr.source_branch && (
+                        <p className="text-xs text-indigo-500 mt-1">
+                          <code className="bg-white border border-indigo-100 px-1.5 py-0.5 rounded">{mr.source_branch}</code>
+                          {mr.target_branch && <> → <code className="bg-white border border-indigo-100 px-1.5 py-0.5 rounded">{mr.target_branch}</code></>}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {mr.mr_url && (
+                      <a
+                        href={mr.mr_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="flex items-center gap-1.5 rounded-lg border border-indigo-300 px-3 py-1.5 text-sm text-indigo-700 hover:bg-indigo-100"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        Open PR
+                      </a>
+                    )}
+                    {!isMerged && (
+                      <button
+                        onClick={() => handleConfirmMerge(mr.id)}
+                        disabled={isConfirming || confirming}
+                        className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        <GitMerge className="h-3.5 w-3.5" />
+                        {isConfirming ? 'Confirming…' : 'Mark as Merged'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {/* PR links — shown once PRs exist (creating_mr, completed, closed states) */}
+      {!(run.status === 'pr_open' || run.status === 'mr_open') &&
+        run.merge_requests && run.merge_requests.some(m => m.mr_url) && (
+        <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-4 mb-4 space-y-2">
+          {run.merge_requests.filter(m => m.mr_url).map((m) => {
+            const repoLabel = m.repo_type === 'workspace' ? `${m.repo_name ?? 'Repository'} PR`
+              : m.repo_type === 'backend' ? 'Backend PR'
+              : m.repo_type === 'frontend' ? 'Frontend PR'
+              : 'Pull Request'
+            return (
+              <div key={m.id} className="flex items-center justify-between gap-3">
+                <div className="text-sm">
+                  <span className="font-medium text-indigo-800">{repoLabel}</span>
+                  {m.source_branch && (
+                    <span className="ml-2 text-xs text-indigo-500">
+                      <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-100">{m.source_branch}</code>
+                      {m.target_branch && <> → <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-100">{m.target_branch}</code></>}
+                    </span>
+                  )}
+                </div>
+                <a
+                  href={m.mr_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 shrink-0"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Open PR
+                </a>
+              </div>
+            )
+          })}
         </div>
       )}
 
@@ -369,7 +789,7 @@ export default function PipelineDetail() {
 
       {/* Logs */}
       <div className="rounded-xl border bg-white p-5">
-        <LogStream runId={runId} isActive={isActive} />
+        <LogStream runId={runId} isActive={isActive} onMessage={handleLogMessage} />
       </div>
 
       {/* Agent history */}
@@ -378,9 +798,19 @@ export default function PipelineDetail() {
           <h3 className="font-semibold mb-3 text-sm">Agent History</h3>
           <div className="space-y-2">
             {run.agent_runs.map((a) => (
-              <div key={a.id} className="flex items-center justify-between text-sm">
-                <span className="font-mono text-gray-700">{a.agent_type}</span>
-                <div className="flex items-center gap-3">
+              <div key={a.id} className="flex items-start justify-between text-sm gap-2">
+                <div className="min-w-0">
+                  <span className="font-mono text-gray-700">{a.agent_type}</span>
+                  {a.claude_session_id && (
+                    <span
+                      className="ml-2 text-xs text-gray-400 font-mono truncate"
+                      title={`Claude session: ${a.claude_session_id}`}
+                    >
+                      session:{a.claude_session_id.slice(0, 8)}…
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-3 shrink-0">
                   {a.started_at && (
                     <span className="text-xs text-gray-400">
                       {fmtTime(a.started_at)}

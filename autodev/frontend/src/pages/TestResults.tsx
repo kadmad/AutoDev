@@ -1,16 +1,69 @@
 import { useState, useEffect } from 'react'
 import ReactMarkdown from 'react-markdown'
 import { TestResult, TestScenario, pipelineApi } from '../services/api'
-import { Plus, Pencil, Trash2, Check, X, SkipForward, ChevronDown, ChevronUp, Monitor, RefreshCw } from 'lucide-react'
+import { Plus, Pencil, Trash2, Check, X, SkipForward, ChevronDown, ChevronUp, Monitor, RefreshCw, Zap, Database, ExternalLink, Clipboard, Square } from 'lucide-react'
 
 interface Props {
   runId: string
   result: TestResult
   onAction: () => void
   readOnly?: boolean
+  appBaseUrl?: string      // e.g. "http://localhost:3000" — used to build clickable links
+  testServerUrl?: string   // active server URL kept alive by the pipeline during test_review
+  pipelineStatus?: string  // current pipeline status — "testing" means Playwright is running
+  scenarioOverrides?: Record<string, string>  // real-time status updates from WebSocket
+  onStopPlaywright?: () => Promise<void>
+  stoppingPlaywright?: boolean
 }
 
-function newScenario(type: 'playwright' | 'manual' = 'manual'): TestScenario {
+// ── URL helpers ───────────────────────────────────────────────────────────────
+
+/** Extract the first URL or relative path from a scenario's text. */
+function extractFirstUrl(text: string, baseUrl?: string): string | null {
+  if (!text) return null
+  // Absolute URL
+  const absMatch = text.match(/https?:\/\/[^\s"'<>`\)]+/)
+  if (absMatch) return absMatch[0]
+  // Relative path like /websites/ or /api/items (needs baseUrl to be useful)
+  const relMatch = text.match(/(?:^|[\s→"'`])(\/[a-zA-Z0-9_][a-zA-Z0-9/_\-.?=&#%]*)/)
+  if (relMatch) {
+    const path = relMatch[1]
+    return baseUrl ? `${baseUrl}${path}` : null  // skip relative-only if no baseUrl
+  }
+  return null
+}
+
+/** True when the scenario text describes an HTTP API call (not a browser navigation). */
+function looksLikeApiCall(text: string): boolean {
+  const lower = text.toLowerCase()
+  return /\b(post|put|delete|patch)\b/.test(lower) && /\b(endpoint|api|curl|request|body|payload|json)\b/.test(lower)
+}
+
+/** Build a Postman deeplink to import a single request collection via the desktop app. */
+function buildPostmanLink(url: string, method = 'GET', body?: string): string {
+  const collection = {
+    info: { name: 'AutoDev Test', schema: 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json' },
+    item: [{
+      name: `${method} ${url}`,
+      request: {
+        method,
+        header: [],
+        url: { raw: url, host: [url] },
+        ...(body && body !== 'none' ? { body: { mode: 'raw', raw: body, options: { raw: { language: 'json' } } } } : {}),
+      },
+    }],
+  }
+  try { return `postman://app/collections/import?data=${btoa(JSON.stringify(collection))}` } catch { return '' }
+}
+
+/** Build a curl command string for an API scenario. */
+function buildCurlCmd(url: string, method = 'GET', body?: string): string {
+  let cmd = `curl -X ${method} "${url}"`
+  if (body && body !== 'none') cmd += ` -H "Content-Type: application/json" -d '${body}'`
+  return cmd
+}
+
+function newScenario(type: 'playwright' | 'manual' | 'api' = 'manual'): TestScenario {
   return {
     id: `s-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     name: '',
@@ -25,6 +78,7 @@ function buildFailedSummary(
   playwrightScenarios: TestScenario[],
   manualScenarios: TestScenario[],
   result?: TestResult,
+  apiScenarios: TestScenario[] = [],
 ): string {
   const parts: string[] = []
 
@@ -43,6 +97,17 @@ function buildFailedSummary(
     parts.push(`Full automated browser test report:\n\n${result.browser_test_output}`)
   }
 
+  const failedApi = apiScenarios.filter((s) => s.status === 'failed')
+  if (failedApi.length > 0) {
+    const lines = failedApi.map((s, i) => {
+      let text = `${i + 1}. [API] ${s.method} ${s.url} — ${s.name}`
+      if (s.actual_status !== undefined) text += `\n   HTTP: got ${s.actual_status}, expected ${s.expected_status}`
+      if (s.db_collection && s.db_actual) text += `\n   DB (${s.db_collection}): ${s.db_actual}`
+      return text
+    })
+    parts.push(`The following API tests FAILED (curl + MongoDB check):\n\n${lines.join('\n\n')}`)
+  }
+
   const failedManual = manualScenarios.filter((s) => s.status === 'failed')
   if (failedManual.length > 0) {
     const lines = failedManual.map((s, i) => {
@@ -55,6 +120,170 @@ function buildFailedSummary(
   }
 
   return parts.join('\n\n---\n\n')
+}
+
+// ── Brewing bubbles animation (shown while playwright tests are running) ─────
+function BrewingBubbles() {
+  const dots = [
+    { sz: 7,  l: 0,  delay: '0s',    dur: '1.9s', color: '#6366f1' },
+    { sz: 5,  l: 11, delay: '0.45s', dur: '2.2s', color: '#818cf8' },
+    { sz: 9,  l: 21, delay: '0.85s', dur: '1.7s', color: '#a78bfa' },
+    { sz: 5,  l: 32, delay: '0.25s', dur: '2.4s', color: '#6366f1' },
+    { sz: 7,  l: 6,  delay: '1.15s', dur: '2.0s', color: '#c084fc' },
+    { sz: 4,  l: 27, delay: '0.65s', dur: '1.6s', color: '#818cf8' },
+  ]
+  return (
+    <span style={{ position: 'relative', display: 'inline-block', width: 44, height: 20, verticalAlign: 'middle' }}>
+      <style>{`
+        @keyframes brew-float {
+          0%   { transform: translateY(2px) scale(1);    opacity: 0.9; }
+          60%  { opacity: 0.75; }
+          100% { transform: translateY(-20px) scale(0.15); opacity: 0; }
+        }
+      `}</style>
+      {dots.map((d, i) => (
+        <span
+          key={i}
+          style={{
+            position: 'absolute',
+            bottom: 0,
+            left: d.l,
+            width: d.sz,
+            height: d.sz,
+            borderRadius: '50%',
+            background: d.color,
+            animation: `brew-float ${d.dur} ${d.delay} ease-out infinite`,
+            display: 'inline-block',
+          }}
+        />
+      ))}
+    </span>
+  )
+}
+
+// ── API Test card ──────────────────────────────────────────────────────────────
+function APITestCard({ scenario, idx }: { scenario: TestScenario; idx: number }) {
+  const [expanded, setExpanded] = useState(false)
+  const status = scenario.status
+
+  const methodColors: Record<string, string> = {
+    GET: 'bg-blue-100 text-blue-700',
+    POST: 'bg-green-100 text-green-700',
+    PUT: 'bg-yellow-100 text-yellow-700',
+    PATCH: 'bg-orange-100 text-orange-700',
+    DELETE: 'bg-red-100 text-red-700',
+  }
+  const methodCls = methodColors[scenario.method ?? 'GET'] ?? 'bg-gray-100 text-gray-700'
+
+  const statusCls =
+    status === 'passed'
+      ? 'bg-green-100 text-green-700 border-green-200'
+      : status === 'failed'
+      ? 'bg-red-100 text-red-600 border-red-200'
+      : status === 'skipped'
+      ? 'bg-gray-100 text-gray-400 border-gray-200'
+      : 'bg-gray-100 text-gray-500 border-gray-200'
+
+  const cardBorder =
+    status === 'passed'
+      ? 'border-green-200 bg-green-50'
+      : status === 'failed'
+      ? 'border-red-200 bg-red-50'
+      : 'border-gray-200 bg-white'
+
+  const httpOk = scenario.actual_status === scenario.expected_status
+  const dbOk = !scenario.db_collection || scenario.db_collection === ''
+    || (scenario.db_actual && scenario.db_actual !== 'null' && scenario.db_actual !== 'timeout')
+
+  return (
+    <div className={`rounded-lg border p-3.5 transition-colors ${cardBorder}`}>
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-start gap-2 min-w-0 flex-1">
+          <span className="text-xs text-gray-400 font-mono mt-0.5 shrink-0">{idx + 1}</span>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {scenario.method && (
+                <span className={`rounded px-1.5 py-0.5 text-xs font-bold font-mono ${methodCls}`}>
+                  {scenario.method}
+                </span>
+              )}
+              <span className="text-xs font-mono text-gray-500 truncate">{scenario.url}</span>
+            </div>
+            <p className={`text-sm font-medium mt-0.5 ${status === 'passed' ? 'text-green-800' : status === 'failed' ? 'text-red-800' : 'text-gray-800'}`}>
+              {scenario.name}
+            </p>
+          </div>
+        </div>
+        <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-semibold shrink-0 ${statusCls}`}>
+          {status === 'passed' ? 'PASSED' : status === 'failed' ? 'FAILED' : status === 'skipped' ? 'SKIPPED' : 'PENDING'}
+        </span>
+      </div>
+
+      {/* Result summary row */}
+      {(scenario.actual_status !== undefined || scenario.db_collection) && (
+        <div className="flex items-center gap-3 mt-2 text-xs">
+          {scenario.actual_status !== undefined && (
+            <span className={`flex items-center gap-1 ${httpOk ? 'text-green-600' : 'text-red-600'}`}>
+              <Zap className="h-3 w-3" />
+              HTTP {scenario.actual_status} {httpOk ? '✓' : `(expected ${scenario.expected_status})`}
+            </span>
+          )}
+          {scenario.db_collection && scenario.db_collection !== '' && (
+            <span className={`flex items-center gap-1 ${dbOk ? 'text-green-600' : 'text-red-600'}`}>
+              <Database className="h-3 w-3" />
+              {scenario.db_collection} {dbOk ? '✓' : '✗'}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Expand for full details */}
+      <button
+        onClick={() => setExpanded((v) => !v)}
+        className="flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600 mt-2 self-start"
+      >
+        {expanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+        {expanded ? 'Hide details' : 'Show details'}
+      </button>
+
+      {expanded && (
+        <div className="mt-2 rounded bg-white border border-gray-100 p-2.5 space-y-2 text-xs font-mono">
+          {scenario.body && scenario.body !== 'none' && (
+            <div>
+              <p className="font-semibold text-gray-500 mb-0.5 font-sans">Request Body</p>
+              <pre className="text-gray-700 whitespace-pre-wrap break-all">{scenario.body}</pre>
+            </div>
+          )}
+          {scenario.actual_response && (
+            <div>
+              <p className="font-semibold text-gray-500 mb-0.5 font-sans">Response</p>
+              <pre className="text-gray-700 whitespace-pre-wrap break-all max-h-32 overflow-auto">{scenario.actual_response}</pre>
+            </div>
+          )}
+          {scenario.db_query && scenario.db_query !== 'skip' && (
+            <div>
+              <p className="font-semibold text-gray-500 mb-0.5 font-sans">DB Query ({scenario.db_database}.{scenario.db_collection})</p>
+              <pre className="text-gray-600">{scenario.db_query}</pre>
+            </div>
+          )}
+          {scenario.db_actual && (
+            <div>
+              <p className="font-semibold text-gray-500 mb-0.5 font-sans">DB Result</p>
+              <pre className={`whitespace-pre-wrap break-all max-h-40 overflow-auto ${scenario.db_actual === 'null' || scenario.db_actual === 'timeout' ? 'text-red-500' : 'text-green-700'}`}>
+                {scenario.db_actual}
+              </pre>
+            </div>
+          )}
+          {scenario.db_expected_fields && scenario.db_expected_fields !== 'skip' && (
+            <div>
+              <p className="font-semibold text-gray-500 mb-0.5 font-sans">Expected DB Fields</p>
+              <pre className="text-gray-600">{scenario.db_expected_fields}</pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
 // ── Playwright scenario card ──────────────────────────────────────────────────
@@ -231,7 +460,7 @@ function EditModal({
 }
 
 // ── Main component ────────────────────────────────────────────────────────────
-export default function TestResults({ runId, result, onAction, readOnly }: Props) {
+export default function TestResults({ runId, result, onAction, readOnly, appBaseUrl, testServerUrl, pipelineStatus, scenarioOverrides, onStopPlaywright, stoppingPlaywright }: Props) {
   const [scenarios, setScenarios] = useState<TestScenario[]>([])
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editDraft, setEditDraft] = useState<Partial<TestScenario>>({})
@@ -242,6 +471,36 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
   const [reworkFeedback, setReworkFeedback] = useState('')
   const [browserExpanded, setBrowserExpanded] = useState(false)
   const [retryingIds, setRetryingIds] = useState<Set<string>>(new Set())
+  const [copiedCurlId, setCopiedCurlId] = useState<string | null>(null)
+  const [serverRunning, setServerRunning] = useState(false)
+  const [serverStarting, setServerStarting] = useState(false)
+  const [serverError, setServerError] = useState<string | null>(null)
+  const [liveServerUrl, setLiveServerUrl] = useState<string | null>(testServerUrl ?? null)
+
+  // Editable base URL for manual test links — persists per pipeline run in localStorage
+  // testServerUrl (pipeline-managed) takes priority over appBaseUrl (project server_port)
+  const lsKey = `autodev:baseUrl:${runId}`
+  const [baseUrl, setBaseUrl] = useState<string>(() => {
+    const stored = localStorage.getItem(lsKey)
+    if (stored) return stored
+    return testServerUrl ?? appBaseUrl ?? 'http://localhost:3000'
+  })
+  // Sync when the pipeline starts its server (testServerUrl becomes available)
+  useEffect(() => {
+    if (testServerUrl && !localStorage.getItem(lsKey)) {
+      setBaseUrl(testServerUrl)
+    } else if (appBaseUrl && !localStorage.getItem(lsKey) && !testServerUrl) {
+      setBaseUrl(appBaseUrl)
+    }
+  }, [testServerUrl, appBaseUrl, lsKey])
+
+  // Poll server status once on mount
+  useEffect(() => {
+    pipelineApi.testServerStatus(runId).then((r) => {
+      setServerRunning(r.data.running)
+      if (r.data.url) setLiveServerUrl(r.data.url)
+    }).catch(() => {})
+  }, [runId])
 
   useEffect(() => {
     if (result.scenarios) {
@@ -255,9 +514,29 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
     }
   }, [result.scenarios])
 
-  // Split into playwright vs manual
+  // Split into playwright / api / manual
   const playwrightScenarios = scenarios.filter((s) => s.type === 'playwright')
-  const manualScenarios = scenarios.filter((s) => s.type !== 'playwright')
+  const apiScenarios = scenarios.filter((s) => s.type === 'api')
+  const manualScenarios = scenarios.filter((s) => s.type !== 'playwright' && s.type !== 'api')
+
+  // True when the pipeline is actively running Playwright tests in the background
+  const isPlaywrightActivelyRunning = pipelineStatus === 'testing' && playwrightScenarios.length > 0
+
+  // Merge real-time overrides into playwright scenarios for display
+  const playwrightDisplay = playwrightScenarios.map((s) => {
+    if (isPlaywrightActivelyRunning && retryingIds.size === 0) {
+      // Override status: if we have a real-time update use it, otherwise show "pending" (in progress)
+      const liveStatus = scenarioOverrides?.[s.id]
+      return { ...s, status: (liveStatus ?? 'pending') as TestScenario['status'] }
+    }
+    return s
+  })
+
+  // Show brewing animation while playwright tests are still running / being retried
+  const isPlaywrightRunning =
+    isPlaywrightActivelyRunning ||
+    (playwrightScenarios.length > 0 && !result.browser_test_status) ||
+    retryingIds.size > 0
 
   // ── Row / card actions ─────────────────────────────────────────────────────
   const markPass = (id: string) =>
@@ -313,8 +592,23 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
     }
   }
 
+  const retryAllFailed = async () => {
+    const failedIds = playwrightScenarios.filter((s) => s.status === 'failed').map((s) => s.id)
+    if (!failedIds.length) return
+    setRetryingIds(new Set(failedIds))
+    try {
+      const resp = await pipelineApi.retryPlaywright(runId, failedIds)
+      const updated: TestScenario[] = JSON.parse(resp.data.scenarios)
+      setScenarios(updated)
+    } catch {
+      // keep existing on error
+    } finally {
+      setRetryingIds(new Set())
+    }
+  }
+
   const openReworkForm = () => {
-    setReworkFeedback(buildFailedSummary(playwrightScenarios, manualScenarios, result))
+    setReworkFeedback(buildFailedSummary(playwrightScenarios, manualScenarios, result, apiScenarios))
     setShowReworkForm(true)
   }
 
@@ -365,14 +659,19 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
   const manualFailed = manualScenarios.filter((s) => s.status === 'failed').length
   const manualTotal = manualScenarios.length
 
-  const playwrightPassed = playwrightScenarios.filter((s) => s.status === 'passed').length
-  const playwrightFailed = playwrightScenarios.filter((s) => s.status === 'failed').length
+  const playwrightPassed = playwrightDisplay.filter((s) => s.status === 'passed').length
+  const playwrightFailed = playwrightDisplay.filter((s) => s.status === 'failed').length
+  const playwrightPending = playwrightDisplay.filter((s) => s.status === 'pending').length
 
-  const hasFailed = manualFailed > 0 || playwrightFailed > 0
+  const apiPassed = apiScenarios.filter((s) => s.status === 'passed').length
+  const apiFailed = apiScenarios.filter((s) => s.status === 'failed').length
+
+  const hasFailed = manualFailed > 0 || playwrightFailed > 0 || apiFailed > 0
   const allManualPassed = manualTotal > 0 && manualPassed === manualTotal
   const allPassed =
     (manualTotal === 0 || allManualPassed) &&
-    (playwrightScenarios.length === 0 || playwrightFailed === 0)
+    (playwrightScenarios.length === 0 || playwrightFailed === 0) &&
+    (apiScenarios.length === 0 || apiFailed === 0)
 
   return (
     <div className="rounded-xl border bg-white p-5 space-y-5">
@@ -381,18 +680,51 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
       {playwrightScenarios.length > 0 && (
         <div>
           <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <Monitor className="h-4 w-4 text-indigo-500" />
               <h3 className="font-semibold text-gray-900">Playwright Automated Tests</h3>
+              {isPlaywrightRunning && <BrewingBubbles />}
               <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${
-                playwrightFailed > 0
+                isPlaywrightActivelyRunning
+                  ? 'bg-blue-100 text-blue-700'
+                  : playwrightFailed > 0
                   ? 'bg-red-100 text-red-600'
                   : playwrightPassed === playwrightScenarios.length
                   ? 'bg-green-100 text-green-700'
                   : 'bg-gray-100 text-gray-500'
               }`}>
-                {playwrightPassed}/{playwrightScenarios.length} passed
+                {isPlaywrightActivelyRunning
+                  ? `${playwrightPassed} passed · ${playwrightPending} pending`
+                  : `${playwrightPassed}/${playwrightScenarios.length} passed`}
               </span>
+              {/* Stop button — shown while pipeline is actively running tests */}
+              {isPlaywrightActivelyRunning && onStopPlaywright && (
+                <button
+                  onClick={onStopPlaywright}
+                  disabled={stoppingPlaywright}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium bg-red-100 text-red-700 hover:bg-red-200 disabled:opacity-50"
+                >
+                  {stoppingPlaywright
+                    ? <RefreshCw className="h-3 w-3 animate-spin" />
+                    : <Square className="h-3 w-3" />}
+                  {stoppingPlaywright ? 'Stopping…' : 'Stop Tests'}
+                </button>
+              )}
+              {!readOnly && !isPlaywrightActivelyRunning && playwrightFailed > 0 && retryingIds.size === 0 && (
+                <button
+                  onClick={retryAllFailed}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-700 hover:bg-amber-200"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry {playwrightFailed} failed
+                </button>
+              )}
+              {retryingIds.size > 1 && (
+                <span className="inline-flex items-center gap-1 text-xs text-indigo-600">
+                  <RefreshCw className="h-3 w-3 animate-spin" />
+                  Running {retryingIds.size} tests…
+                </span>
+              )}
             </div>
             {/* Full report toggle */}
             {result.browser_test_output && (
@@ -408,7 +740,7 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
 
           {/* Per-scenario cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
-            {playwrightScenarios.map((s, idx) =>
+            {playwrightDisplay.map((s, idx) =>
               editingId === s.id ? (
                 <div key={s.id} className="sm:col-span-2">
                   <EditModal
@@ -424,7 +756,7 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
                   scenario={s}
                   idx={idx}
                   readOnly={readOnly}
-                  retrying={retryingIds.has(s.id)}
+                  retrying={retryingIds.has(s.id) || (isPlaywrightActivelyRunning && s.status === 'pending')}
                   onEdit={startEdit}
                   onDelete={deleteScenario}
                   onRetry={retryScenario}
@@ -439,6 +771,32 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
               <ReactMarkdown>{result.browser_test_output}</ReactMarkdown>
             </div>
           )}
+        </div>
+      )}
+
+      {/* ── API Tests (curl + MongoDB) ── */}
+      {apiScenarios.length > 0 && (
+        <div>
+          <div className="flex items-center gap-2 mb-3">
+            <Zap className="h-4 w-4 text-emerald-500" />
+            <h3 className="font-semibold text-gray-900">API Tests</h3>
+            <Database className="h-3.5 w-3.5 text-emerald-400" />
+            <span className="text-xs text-gray-400">curl + MongoDB</span>
+            <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${
+              apiFailed > 0
+                ? 'bg-red-100 text-red-600'
+                : apiPassed === apiScenarios.length
+                ? 'bg-green-100 text-green-700'
+                : 'bg-gray-100 text-gray-500'
+            }`}>
+              {apiPassed}/{apiScenarios.length} passed
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {apiScenarios.map((s, idx) => (
+              <APITestCard key={s.id} scenario={s} idx={idx} />
+            ))}
+          </div>
         </div>
       )}
 
@@ -523,6 +881,103 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
             </div>
           </div>
         )}
+
+        {/* Test server start/stop toggle */}
+        {(testServerUrl || liveServerUrl) && (
+          <div className={`mb-3 flex items-center gap-3 rounded-lg border px-3 py-2 ${
+            serverRunning ? 'border-green-200 bg-green-50' : 'border-gray-200 bg-gray-50'
+          }`}>
+            <span className={`h-2 w-2 rounded-full shrink-0 ${
+              serverRunning ? 'bg-green-500 animate-pulse' : 'bg-gray-400'
+            }`} />
+            <span className={`text-xs font-medium ${serverRunning ? 'text-green-800' : 'text-gray-600'}`}>
+              {serverRunning ? 'Server running' : 'Server stopped'}
+            </span>
+            {serverRunning && liveServerUrl && (
+              <a href={liveServerUrl} target="_blank" rel="noopener noreferrer"
+                className="text-xs font-mono text-green-700 hover:underline truncate">
+                {liveServerUrl}
+              </a>
+            )}
+            {serverError && (
+              <span className="text-xs text-red-600 truncate">{serverError}</span>
+            )}
+            <div className="ml-auto flex items-center gap-2">
+              {serverRunning && liveServerUrl && (
+                <a href={liveServerUrl} target="_blank" rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded bg-green-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-green-700">
+                  <ExternalLink className="h-3 w-3" />
+                  Open App
+                </a>
+              )}
+              <button
+                disabled={serverStarting}
+                onClick={async () => {
+                  setServerError(null)
+                  if (serverRunning) {
+                    // Optimistic stop — update UI immediately, fire request in background
+                    setServerRunning(false)
+                    pipelineApi.stopTestServer(runId).catch(() => {})
+                  } else {
+                    setServerStarting(true)
+                    try {
+                      const r = await pipelineApi.startTestServer(runId)
+                      // Backend returns immediately (fire-and-forget). Poll /status until running.
+                      if (r.data.url) {
+                        setLiveServerUrl(r.data.url)
+                        setBaseUrl(r.data.url)
+                        localStorage.setItem(lsKey, r.data.url)
+                      }
+                      // Poll up to 60s for the server to become ready
+                      let ready = false
+                      for (let i = 0; i < 60; i++) {
+                        await new Promise(res => setTimeout(res, 1000))
+                        try {
+                          const s = await pipelineApi.testServerStatus(runId)
+                          if (s.data.running) { ready = true; break }
+                        } catch { /* keep polling */ }
+                      }
+                      if (ready) {
+                        setServerRunning(true)
+                      } else {
+                        setServerError('Server did not start in time. Check logs.')
+                      }
+                    } catch (e: any) {
+                      setServerError(e?.response?.data?.detail ?? 'Failed to start server')
+                    } finally { setServerStarting(false) }
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50 ${
+                  serverRunning ? 'bg-red-500 hover:bg-red-600' : 'bg-blue-600 hover:bg-blue-700'
+                }`}
+              >
+                {serverStarting ? (
+                  <RefreshCw className="h-3 w-3 animate-spin" />
+                ) : serverRunning ? (
+                  <Square className="h-3 w-3" />
+                ) : (
+                  <Zap className="h-3 w-3" />
+                )}
+                {serverStarting ? (serverRunning ? 'Stopping…' : 'Starting…') : serverRunning ? 'Stop Server' : 'Start Server'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Editable base URL — used to build "Open in Browser" links */}
+        <div className="mb-2 flex items-center gap-2">
+          <span className="text-xs text-gray-500 shrink-0">App URL:</span>
+          <input
+            type="text"
+            value={baseUrl}
+            onChange={(e) => {
+              setBaseUrl(e.target.value)
+              localStorage.setItem(lsKey, e.target.value)
+            }}
+            className="flex-1 rounded border border-gray-200 px-2 py-1 text-xs font-mono text-gray-700 focus:outline-none focus:ring-1 focus:ring-blue-300 bg-gray-50"
+            placeholder="http://localhost:3000"
+          />
+        </div>
 
         <div className="overflow-x-auto rounded-lg border border-gray-200 mb-3">
           <table className="w-full text-sm">
@@ -610,41 +1065,90 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
                     >
                       <td className="px-3 py-2.5 text-gray-400 text-xs">{idx + 1}</td>
                       <td className="px-3 py-2.5">
-                        <div className="flex items-start gap-1.5 min-w-0">
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1">
-                              <span
-                                className={`font-medium ${
-                                  s.status === 'passed'
-                                    ? 'line-through text-gray-400'
-                                    : s.status === 'failed'
-                                    ? 'text-red-700'
-                                    : 'text-gray-800'
-                                }`}
-                              >
-                                {s.name}
-                              </span>
-                              {(s.steps || s.expected) && (
-                                <button
-                                  onClick={() => setExpandedId(expandedId === s.id ? null : s.id)}
-                                  className="shrink-0 text-gray-300 hover:text-gray-500"
-                                  title="Show full details"
-                                >
-                                  {expandedId === s.id ? (
-                                    <ChevronUp className="h-3.5 w-3.5" />
-                                  ) : (
-                                    <ChevronDown className="h-3.5 w-3.5" />
+                        {(() => {
+                          const combinedText = `${s.name} ${s.steps ?? ''} ${s.expected ?? ''}`
+                          const isApi = looksLikeApiCall(combinedText)
+                          const actionUrl = extractFirstUrl(combinedText, baseUrl)
+                          // For API scenarios, detect method from text
+                          const methodMatch = combinedText.match(/\b(POST|PUT|DELETE|PATCH|GET)\b/i)
+                          const method = methodMatch ? methodMatch[1].toUpperCase() : 'GET'
+                          const postmanLink = actionUrl ? buildPostmanLink(actionUrl, method) : ''
+                          const curlCmd = actionUrl ? buildCurlCmd(actionUrl, method) : ''
+                          return (
+                            <div className="flex items-start gap-1.5 min-w-0">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1 flex-wrap">
+                                  <span
+                                    className={`font-medium ${
+                                      s.status === 'passed'
+                                        ? 'line-through text-gray-400'
+                                        : s.status === 'failed'
+                                        ? 'text-red-700'
+                                        : 'text-gray-800'
+                                    }`}
+                                  >
+                                    {s.name}
+                                  </span>
+                                  {(s.steps || s.expected) && (
+                                    <button
+                                      onClick={() => setExpandedId(expandedId === s.id ? null : s.id)}
+                                      className="shrink-0 text-gray-300 hover:text-gray-500"
+                                      title="Show full details"
+                                    >
+                                      {expandedId === s.id ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                                    </button>
                                   )}
-                                </button>
-                              )}
+                                  {/* Action buttons */}
+                                  {actionUrl && !isApi && (
+                                    <a
+                                      href={actionUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs bg-blue-50 text-blue-600 hover:bg-blue-100 border border-blue-200 font-medium"
+                                      title={`Open ${actionUrl}`}
+                                    >
+                                      <ExternalLink className="h-3 w-3" />
+                                      Open
+                                    </a>
+                                  )}
+                                  {actionUrl && isApi && (
+                                    <>
+                                      {postmanLink && (
+                                        <a
+                                          href={postmanLink}
+                                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs bg-orange-50 text-orange-600 hover:bg-orange-100 border border-orange-200 font-medium"
+                                          title="Open in Postman desktop"
+                                        >
+                                          <ExternalLink className="h-3 w-3" />
+                                          Postman
+                                        </a>
+                                      )}
+                                      {curlCmd && (
+                                        <button
+                                          onClick={() => {
+                                            navigator.clipboard.writeText(curlCmd)
+                                            setCopiedCurlId(s.id)
+                                            setTimeout(() => setCopiedCurlId(null), 2000)
+                                          }}
+                                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs bg-gray-50 text-gray-600 hover:bg-gray-100 border border-gray-200 font-medium"
+                                          title="Copy cURL command (paste into Postman Import)"
+                                        >
+                                          {copiedCurlId === s.id ? <Check className="h-3 w-3 text-green-600" /> : <Clipboard className="h-3 w-3" />}
+                                          {copiedCurlId === s.id ? 'Copied!' : 'cURL'}
+                                        </button>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                                {s.steps && (
+                                  <p className="text-xs text-gray-400 mt-0.5 truncate max-w-xs" title={s.steps}>
+                                    {s.steps}
+                                  </p>
+                                )}
+                              </div>
                             </div>
-                            {s.steps && (
-                              <p className="text-xs text-gray-400 mt-0.5 truncate max-w-xs" title={s.steps}>
-                                {s.steps}
-                              </p>
-                            )}
-                          </div>
-                        </div>
+                          )
+                        })()}
                       </td>
                       <td className="px-3 py-2.5">
                         <span
@@ -730,6 +1234,24 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
                                 <p className="text-gray-700 whitespace-pre-line">{s.expected}</p>
                               </div>
                             )}
+                            {(() => {
+                              const combinedText = `${s.name} ${s.steps ?? ''} ${s.expected ?? ''}`
+                              const actionUrl = extractFirstUrl(combinedText, baseUrl)
+                              if (!actionUrl) return null
+                              return (
+                                <div className="pt-1 border-t border-gray-100">
+                                  <a
+                                    href={actionUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1.5 text-blue-600 hover:text-blue-700 font-mono text-xs hover:underline"
+                                  >
+                                    <ExternalLink className="h-3 w-3 shrink-0" />
+                                    {actionUrl}
+                                  </a>
+                                </div>
+                              )
+                            })()}
                           </div>
                         </td>
                       </tr>
@@ -758,9 +1280,9 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
         <div className="rounded-lg bg-orange-50 border border-orange-200 p-4">
           <label className="block text-sm font-medium text-orange-800 mb-1">
             Code Change Request
-            {(manualFailed > 0 || playwrightFailed > 0) && (
+            {(manualFailed > 0 || playwrightFailed > 0 || apiFailed > 0) && (
               <span className="ml-2 text-xs font-normal text-orange-600">
-                ({playwrightFailed + manualFailed} failed test{playwrightFailed + manualFailed > 1 ? 's' : ''} pre-filled)
+                ({playwrightFailed + apiFailed + manualFailed} failed test{playwrightFailed + apiFailed + manualFailed > 1 ? 's' : ''} pre-filled)
               </span>
             )}
           </label>
@@ -809,7 +1331,7 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
               }`}
             >
               {hasFailed
-                ? `Request Code Changes (${playwrightFailed + manualFailed} failed)`
+                ? `Request Code Changes (${playwrightFailed + apiFailed + manualFailed} failed)`
                 : 'Request Code Changes'}
             </button>
           )}
@@ -836,7 +1358,7 @@ export default function TestResults({ runId, result, onAction, readOnly }: Props
               : allPassed
               ? '✓ All Passed — Create PR'
               : hasFailed
-              ? `Fix ${playwrightFailed + manualFailed} failed case${playwrightFailed + manualFailed > 1 ? 's' : ''} to proceed`
+              ? `Fix ${playwrightFailed + apiFailed + manualFailed} failed case${playwrightFailed + apiFailed + manualFailed > 1 ? 's' : ''} to proceed`
               : `Testing Done — Create PR (${manualPassed}/${manualTotal} manual passed)`}
           </button>
         </div>

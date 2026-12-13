@@ -19,5 +19,6 @@ class AgentRun(Base):
     exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     output_log: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    claude_session_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     pipeline_run = relationship("PipelineRun", back_populates="agent_runs")

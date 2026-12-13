@@ -97,7 +97,7 @@ db-reset:
 
 backend:
 	@echo "$(BOLD)[backend] Starting FastAPI on :8000…$(RESET)"
-	@cd $(BACKEND_DIR) && ../$(UVICORN) app.main:app --port 8000 --reload
+	@cd $(BACKEND_DIR) && ../$(UVICORN) app.main:app --port 8000 --reload --reload-dir app --timeout-graceful-shutdown 5
 
 worker:
 	@echo "$(BOLD)[worker] Starting rq worker…$(RESET)"
@@ -115,7 +115,7 @@ frontend:
 
 dev: infra-up
 	@echo "$(BOLD)[backend] Starting…$(RESET)"
-	@cd $(BACKEND_DIR) && ../$(UVICORN) app.main:app --port 8000 --reload >> /tmp/autodev-backend.log 2>&1 & \
+	@cd $(BACKEND_DIR) && ../$(UVICORN) app.main:app --port 8000 --reload --reload-dir app --timeout-graceful-shutdown 5 >> /tmp/autodev-backend.log 2>&1 & \
 		echo $$! > /tmp/autodev-backend.pid
 	@sleep 2
 	@echo "$(BOLD)[worker] Starting…$(RESET)"

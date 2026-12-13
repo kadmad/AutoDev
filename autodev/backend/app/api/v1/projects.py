@@ -1,3 +1,4 @@
+import os
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -8,18 +9,53 @@ from app.dependencies import get_current_user
 from app.models.user import User
 from app.models.project import Project
 from app.schemas.project import ProjectCreate, ProjectUpdate, ProjectResponse, TECH_STACKS
-from app.services.gitlab_service import GitLabService
+from app.services.workspace import scan_workspace
+from pydantic import BaseModel
 
 router = APIRouter()
 
 
-def _encrypt_token(token: str | None) -> str | None:
-    """Placeholder — in production use AES-256 via cryptography lib."""
-    return token
+# Columns that cannot be NULL — a null in an update payload means "leave unchanged".
+_NOT_NULL_FIELDS = {"name", "base_branch", "human_intervention", "import_open_tasks"}
 
 
-def _decrypt_token(token: str | None) -> str | None:
-    return token
+# NOTE: static paths must be declared BEFORE "/projects/{project_id}", otherwise
+# "tech-stacks" is parsed as a UUID and the request fails with 422.
+@router.get("/projects/tech-stacks")
+async def get_tech_stacks():
+    return TECH_STACKS
+
+
+class WorkspacePreviewRequest(BaseModel):
+    path: str
+
+
+def _scan_to_dict(scan) -> dict:
+    return {
+        "root": scan.root,
+        "warnings": scan.warnings,
+        "repos": [r.to_dict() for r in scan.repos],
+    }
+
+
+@router.post("/projects/workspace/preview")
+async def preview_workspace(data: WorkspacePreviewRequest, current_user: User = Depends(get_current_user)):
+    """Resolve a .code-workspace file (or a directory of repos) so the UI can show what will be used."""
+    try:
+        return _scan_to_dict(await scan_workspace(data.path))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+async def _validate_workspace(path: str | None) -> str | None:
+    """Normalise + validate a workspace path (None/empty clears it). Raises 400 when unusable."""
+    if not path or not path.strip():
+        return None
+    try:
+        scan = await scan_workspace(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Workspace: {exc}")
+    return os.path.realpath(os.path.expanduser(path.strip())) if scan.repos else None
 
 
 @router.get("/projects", response_model=list[ProjectResponse])
@@ -38,8 +74,7 @@ async def create_project(
     db: AsyncSession = Depends(get_db),
 ):
     project_data = data.model_dump()
-    if project_data.get("gitlab_token"):
-        project_data["gitlab_token"] = _encrypt_token(project_data["gitlab_token"])
+    project_data["workspace_file"] = await _validate_workspace(project_data.get("workspace_file"))
     project = Project(user_id=current_user.id, **project_data)
     db.add(project)
     await db.commit()
@@ -76,15 +111,47 @@ async def update_project(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    updates = data.model_dump(exclude_none=True)
-    if "gitlab_token" in updates:
-        updates["gitlab_token"] = _encrypt_token(updates["gitlab_token"])
+    # exclude_unset (not exclude_none): fields the client explicitly sends as null are CLEARED
+    # (e.g. removing server_port). Only NOT NULL columns ignore nulls.
+    updates = data.model_dump(exclude_unset=True)
+    for field in list(updates):
+        if updates[field] is None and field in _NOT_NULL_FIELDS:
+            del updates[field]
+    # The edit form never receives the stored token, so an empty value means "unchanged".
+    if not updates.get("gitlab_token"):
+        updates.pop("gitlab_token", None)
+    # Only re-validate the workspace when it is being changed (a moved file must not block other edits)
+    if "workspace_file" in updates and updates["workspace_file"] != project.workspace_file:
+        updates["workspace_file"] = await _validate_workspace(updates["workspace_file"])
+    elif "workspace_file" in updates:
+        del updates["workspace_file"]
     for field, value in updates.items():
         setattr(project, field, value)
 
     await db.commit()
     await db.refresh(project)
     return project
+
+
+@router.get("/projects/{project_id}/workspace")
+async def get_project_workspace(
+    project_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Repositories currently resolved from the project's workspace file ({repos: []} if none)."""
+    result = await db.execute(
+        select(Project).where(Project.id == project_id, Project.user_id == current_user.id)
+    )
+    project = result.scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if not project.workspace_file:
+        return {"root": None, "warnings": [], "repos": []}
+    try:
+        return _scan_to_dict(await scan_workspace(project.workspace_file))
+    except ValueError as exc:
+        return {"root": None, "warnings": [str(exc)], "repos": []}
 
 
 @router.delete("/projects/{project_id}", status_code=204)
@@ -101,8 +168,3 @@ async def delete_project(
         raise HTTPException(status_code=404, detail="Project not found")
     await db.delete(project)
     await db.commit()
-
-
-@router.get("/projects/tech-stacks")
-async def get_tech_stacks():
-    return TECH_STACKS

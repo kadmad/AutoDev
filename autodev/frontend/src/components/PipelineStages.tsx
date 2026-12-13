@@ -21,7 +21,14 @@ interface Props {
 }
 
 export default function PipelineStages({ currentStatus, currentStage, onStageClick, selectedStage }: Props) {
-  const stageId = currentStage ?? currentStatus
+  // Use whichever of currentStage / currentStatus is further along in the pipeline.
+  // This guards against currentStage lagging behind status (e.g. creating_mr vs pr_open).
+  const stageIdFromStage = currentStage ? STAGE_ORDER.indexOf(currentStage) : -1
+  const stageIdFromStatus = STAGE_ORDER.indexOf(currentStatus)
+  const stageId =
+    stageIdFromStatus !== -1 && stageIdFromStatus >= stageIdFromStage
+      ? currentStatus
+      : (currentStage ?? currentStatus)
   const currentIndex = STAGE_ORDER.indexOf(stageId)
   const isFailed = currentStatus === 'failed' || currentStatus === 'closed'
   const isAllDone = currentStatus === 'completed'

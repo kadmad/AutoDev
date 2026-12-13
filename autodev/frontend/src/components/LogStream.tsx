@@ -14,19 +14,23 @@ interface LogLine {
 interface Props {
   runId: string
   isActive: boolean
+  onMessage?: (data: LogLine) => void
 }
 
+// Keys must match BaseAgent.agent_type values emitted by the backend.
 const AGENT_COLORS: Record<string, string> = {
   planner: 'text-cyan-400',
-  backend_developer: 'text-green-400',
-  frontend_developer: 'text-lime-400',
+  backend_dev: 'text-green-400',
+  frontend_dev: 'text-lime-400',
+  monolithic_dev: 'text-emerald-400',
+  browser_test: 'text-orange-400',
   test_runner: 'text-yellow-400',
   pr_creator: 'text-pink-400',
   zoho_updater: 'text-purple-400',
   system: 'text-gray-400',
 }
 
-export default function LogStream({ runId, isActive }: Props) {
+export default function LogStream({ runId, isActive, onMessage }: Props) {
   const [lines, setLines] = useState<LogLine[]>([])
   const [wsStatus, setWsStatus] = useState<'connecting' | 'open' | 'closed' | 'error'>('connecting')
   const bottomRef = useRef<HTMLDivElement>(null)
@@ -44,16 +48,21 @@ export default function LogStream({ runId, isActive }: Props) {
 
     function connect() {
       if (unmounted.current) return
-      const ws = new WebSocket(makeWsUrl(`/ws/pipeline/${runId}`))
+      const token = localStorage.getItem('autodev_token') ?? undefined
+      const ws = new WebSocket(makeWsUrl(`/ws/pipeline/${runId}`, token))
 
       ws.onopen = () => {
         retryCount.current = 0
         setWsStatus('open')
+        // The server replays the whole log buffer on every (re)connect — start from a clean slate
+        // so a reconnect doesn't duplicate every line.
+        setLines([])
       }
 
       ws.onmessage = (e) => {
         try {
           const data = JSON.parse(e.data) as LogLine
+          onMessage?.(data)
           setLines((prev) => [...prev.slice(-2000), data])
         } catch {
           setLines((prev) => [...prev.slice(-2000), { type: 'log', line: e.data }])
@@ -62,9 +71,11 @@ export default function LogStream({ runId, isActive }: Props) {
 
       ws.onerror = () => setWsStatus('error')
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (unmounted.current) return
         setWsStatus('closed')
+        // 4001/4003 = unauthenticated / not your run — retrying can never succeed.
+        if (ev.code === 4001 || ev.code === 4003) return
         // Auto-reconnect with backoff (max 30s)
         const delay = Math.min(1000 * 2 ** retryCount.current, 30000)
         retryCount.current += 1

@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.api.v1 import setup, users, projects, pipelines, plans, tests, gitlab, zoho, github
+from app.api.v1 import setup, users, projects, pipelines, plans, tests, gitlab, zoho, github, claude_setup
 
 api_router = APIRouter()
 
@@ -30,4 +30,7 @@ api_router.include_router(zoho.router, tags=["zoho"])
 
 # GitHub OAuth
 api_router.include_router(github.router, tags=["github"])
+
+# Claude Optimization Setup
+api_router.include_router(claude_setup.router, tags=["claude-setup"])
 

@@ -18,6 +18,8 @@ class MergeRequest(Base):
     source_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
     target_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="open")
+    repo_type: Mapped[str | None] = mapped_column(String(20), nullable=True)  # "monolithic" | "frontend" | "backend" | "workspace"
+    repo_name: Mapped[str | None] = mapped_column(String(255), nullable=True)  # workspace repo this PR belongs to
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

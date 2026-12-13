@@ -12,6 +12,15 @@ class PipelineTriggerRequest(BaseModel):
     zoho_task_description: Optional[str] = None
 
 
+class ImportUrlRequest(BaseModel):
+    project_id: UUID
+    url: str
+
+
+class ImportOpenRequest(BaseModel):
+    project_id: UUID
+
+
 class AgentRunResponse(BaseModel):
     id: UUID
     agent_type: str
@@ -20,6 +29,7 @@ class AgentRunResponse(BaseModel):
     completed_at: Optional[datetime]
     exit_code: Optional[int]
     error: Optional[str]
+    claude_session_id: Optional[str] = None
 
     model_config = {"from_attributes": True}
 
@@ -65,6 +75,8 @@ class MergeRequestResponse(BaseModel):
     source_branch: Optional[str]
     target_branch: Optional[str]
     status: str
+    repo_type: Optional[str] = None  # "monolithic" | "frontend" | "backend" | "workspace"
+    repo_name: Optional[str] = None  # workspace repository this PR belongs to
     created_at: datetime
     updated_at: datetime
 
@@ -84,6 +96,9 @@ class PipelineRunResponse(BaseModel):
     feature_branch: Optional[str]
     error_message: Optional[str]
     archived: bool = False
+    human_intervention: bool = True
+    server_port: Optional[int] = None         # from project — used to build localhost links in manual tests
+    test_server_url: Optional[str] = None     # active server URL during testing/test_review stage
     created_at: datetime
     updated_at: datetime
     plans: List[PlanResponse] = []
@@ -106,6 +121,7 @@ class PipelineRunSummary(BaseModel):
     feature_branch: Optional[str]
     error_message: Optional[str]
     archived: bool = False
+    human_intervention: bool = True
     merge_requests: List[MergeRequestResponse] = []
     created_at: datetime
     updated_at: datetime
@@ -115,10 +131,15 @@ class PipelineRunSummary(BaseModel):
 
 class PlanApproveRequest(BaseModel):
     user_edits: Optional[str] = None
+    content: Optional[str] = None  # If provided, replaces the plan content before approving
 
 
 class PlanReplanRequest(BaseModel):
     feedback: str
+
+
+class PlanRefineRequest(BaseModel):
+    instructions: str
 
 
 class TestScenario(BaseModel):

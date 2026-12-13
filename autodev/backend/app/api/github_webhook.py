@@ -26,14 +26,13 @@ from app.models.project import Project
 from app.models.user import ZohoConfig
 from app.services.redis_service import publish_log, publish_stage, publish_pipeline_event
 from app.services.zoho_service import post_zoho_comment
+from app.services.webhook_auth import require_inbound_auth
 
 router = APIRouter()
 
 
 def _verify_signature(body: bytes, signature_header: str) -> bool:
     """Return True if the payload matches the configured webhook secret."""
-    if not settings.GITHUB_WEBHOOK_SECRET:
-        return True  # No secret configured — skip verification (dev mode)
     expected = "sha256=" + hmac.new(
         settings.GITHUB_WEBHOOK_SECRET.encode(), body, hashlib.sha256
     ).hexdigest()
@@ -78,8 +77,13 @@ async def _find_run_by_branch(branch: str, db: AsyncSession):
 async def github_webhook(request: Request, db: AsyncSession = Depends(get_db)):
     body = await request.body()
 
-    if not _verify_signature(body, request.headers.get("X-Hub-Signature-256", "")):
-        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    if settings.GITHUB_WEBHOOK_SECRET:
+        if not _verify_signature(body, request.headers.get("X-Hub-Signature-256", "")):
+            raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    else:
+        # No HMAC secret configured: only local callers (or holders of TASK_ASSIGN_SECRET) allowed.
+        # Set GITHUB_WEBHOOK_SECRET to receive real GitHub deliveries through a tunnel.
+        require_inbound_auth(request)
 
     event = request.headers.get("X-GitHub-Event", "")
     content_type = request.headers.get("content-type", "")
@@ -120,10 +124,10 @@ async def github_webhook(request: Request, db: AsyncSession = Depends(get_db)):
             merged = pr.get("merged", False)
             logger.info("[GH-webhook] PR closed event: branch=%r merged=%s url=%r", branch, merged, pr_url)
 
-            run, mr, project, zoho_cfg = await _find_run_by_branch(branch, db)
-
-            # Fallback: match by PR URL stored in merge_requests.mr_url
-            if not mr and pr_url:
+            # Match by PR URL first: multi-repo (workspace) runs use the same branch name in every
+            # repository, so the branch alone cannot say which PR was closed.
+            run = mr = project = zoho_cfg = None
+            if pr_url:
                 fb_result = await db.execute(
                     select(MergeRequest).where(MergeRequest.mr_url == pr_url).limit(1)
                 )
@@ -143,14 +147,29 @@ async def github_webhook(request: Request, db: AsyncSession = Depends(get_db)):
                             zoho_cfg = zc_result.scalar_one_or_none()
 
             if not mr:
+                run, mr, project, zoho_cfg = await _find_run_by_branch(branch, db)
+
+            if not mr:
                 logger.warning("[GH-webhook] No MergeRequest found for branch=%r or url=%r — cannot update pipeline", branch, pr_url)
             else:
                 logger.info("[GH-webhook] Found MR pipeline_run_id=%s run_status=%s", mr.pipeline_run_id, run.status if run else "NO RUN")
 
+            # A run with several PRs (dual-repo / workspace) finishes only when ALL of them are resolved
+            still_open: list = []
+            all_merged = bool(merged)
             if mr:
                 mr.status = "merged" if merged else "closed"
+                await db.flush()
+                siblings = (await db.execute(
+                    select(MergeRequest).where(MergeRequest.pipeline_run_id == mr.pipeline_run_id)
+                )).scalars().all()
+                still_open = [m for m in siblings if m.status not in ("merged", "closed")]
+                all_merged = all(m.status == "merged" for m in siblings)
+                if still_open and run:
+                    publish_log(str(run.id), f"[GitHub] {mr.repo_name or 'PR'} {mr.status}; "
+                                             f"{len(still_open)} PR(s) still open")
 
-            if run and run.status not in ("completed", "failed", "closed"):
+            if run and run.status not in ("completed", "failed", "closed") and not still_open:
                 run_id = str(run.id)
                 # Capture all attributes BEFORE commit (commit expires ORM objects)
                 zoho_task_id = run.zoho_task_id
@@ -158,7 +177,7 @@ async def github_webhook(request: Request, db: AsyncSession = Depends(get_db)):
                 portal = project.zoho_portal_name if project else None
                 proj_id = project.zoho_project_id if project else None
 
-                if merged:
+                if all_merged:
                     run.status = "completed"
                     run.current_stage = "completed"
                     await db.commit()

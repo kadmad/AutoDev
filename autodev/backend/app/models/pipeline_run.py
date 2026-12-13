@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import String, DateTime, Text, ForeignKey
+from sqlalchemy import String, DateTime, Text, ForeignKey, Boolean, Integer, JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 
@@ -26,6 +26,11 @@ class PipelineRun(Base):
     feature_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     archived: Mapped[bool] = mapped_column(default=False, nullable=False, server_default="false")
+    human_intervention: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    worktree_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    worktree_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Workspace (multi-repo) runs: one entry per repository worktree — see services/workspace.py
+    workspace_repos: Mapped[list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ClipboardCheck, GitBranch, RefreshCw, CheckCircle } from 'lucide-react'
+import { ClipboardCheck, GitBranch, RefreshCw, CheckCircle, Wand2, X } from 'lucide-react'
 import { Plan, pipelineApi } from '../services/api'
 import { fmtDateTime } from '../utils/time'
 import PlanContent from '../components/PlanContent'
@@ -16,11 +16,16 @@ export default function PlanReview({ runId, plan, onAction }: Props) {
   const [loading, setLoading] = useState(false)
   const [showNotes, setShowNotes] = useState(false)
   const [showRejectForm, setShowRejectForm] = useState(false)
+  const [showRefineForm, setShowRefineForm] = useState(false)
+  const [refineInstructions, setRefineInstructions] = useState('')
+  const [refining, setRefining] = useState(false)
 
   const handleApprove = async () => {
     setLoading(true)
     try {
-      await pipelineApi.approvePlan(runId, edits ? { user_edits: edits } : undefined)
+      const payload: Record<string, string> = {}
+      if (edits) payload.user_edits = edits
+      await pipelineApi.approvePlan(runId, Object.keys(payload).length ? payload : undefined)
       onAction()
     } finally {
       setLoading(false)
@@ -35,6 +40,19 @@ export default function PlanReview({ runId, plan, onAction }: Props) {
       onAction()
     } finally {
       setLoading(false)
+    }
+  }
+
+  const handleRefine = async () => {
+    if (!refineInstructions.trim()) return
+    setRefining(true)
+    try {
+      await pipelineApi.refinePlan(runId, refineInstructions)
+      setShowRefineForm(false)
+      setRefineInstructions('')
+      onAction()
+    } finally {
+      setRefining(false)
     }
   }
 
@@ -61,13 +79,74 @@ export default function PlanReview({ runId, plan, onAction }: Props) {
       </div>
 
       {/* Plan content */}
-      <div className="px-5 py-5">
+      <div className="px-5 py-4 border-b">
+        <div className="flex items-center justify-between mb-3">
+          <span className="text-xs font-medium text-gray-500 uppercase tracking-wide">Plan Content</span>
+          {!showRefineForm && !showRejectForm && (
+            <button
+              onClick={() => { setShowRefineForm(true); setShowNotes(false) }}
+              className="flex items-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1 text-xs text-violet-700 hover:bg-violet-100"
+            >
+              <Wand2 className="h-3 w-3" />
+              Refine with AI
+            </button>
+          )}
+        </div>
         <PlanContent content={plan.content} />
       </div>
 
+      {/* AI Refine form */}
+      {showRefineForm && (
+        <div className="mx-5 mb-4 mt-3 rounded-lg bg-violet-50 border border-violet-200 p-4">
+          <div className="flex items-center justify-between mb-2">
+            <p className="text-sm font-medium text-violet-800">
+              <Wand2 className="inline h-3.5 w-3.5 mr-1" />
+              Refine Plan with AI
+            </p>
+            <button
+              onClick={() => { setShowRefineForm(false); setRefineInstructions('') }}
+              className="text-violet-400 hover:text-violet-600"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <p className="text-xs text-violet-700 mb-2">
+            Describe what to change — Claude will update the plan while keeping the overall structure.
+          </p>
+          <textarea
+            className="w-full rounded-lg border border-violet-300 bg-white px-3 py-2 text-sm resize-none focus:outline-none focus:ring-2 focus:ring-violet-300"
+            value={refineInstructions}
+            onChange={(e) => setRefineInstructions(e.target.value)}
+            rows={3}
+            autoFocus
+            placeholder="e.g., Add rate limiting to the API endpoint. Use Redis for caching instead of in-memory. Include error handling for edge cases..."
+          />
+          <div className="flex items-center gap-2 mt-3">
+            <button
+              onClick={() => { setShowRefineForm(false); setRefineInstructions('') }}
+              className="text-sm text-gray-500 hover:text-gray-700"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={handleRefine}
+              disabled={!refineInstructions.trim() || refining}
+              className="flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-violet-700 disabled:opacity-50"
+            >
+              {refining ? (
+                <RefreshCw className="h-3 w-3 animate-spin" />
+              ) : (
+                <Wand2 className="h-3 w-3" />
+              )}
+              {refining ? 'Refining...' : 'Refine Plan'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Optional: add notes before approving */}
-      {!showRejectForm && (
-        <div className="px-5 pb-2">
+      {!showRejectForm && !showRefineForm && (
+        <div className="px-5 pb-2 pt-3">
           <button
             onClick={() => setShowNotes((s) => !s)}
             className="text-xs text-gray-500 hover:text-gray-700 underline underline-offset-2"
@@ -129,7 +208,7 @@ export default function PlanReview({ runId, plan, onAction }: Props) {
 
       {/* Action bar */}
       <div className="flex gap-2 px-5 py-4 border-t bg-gray-50">
-        {!showRejectForm && (
+        {!showRejectForm && !showRefineForm && (
           <button
             onClick={() => { setShowRejectForm(true); setShowNotes(false) }}
             className="flex items-center gap-1.5 rounded-lg border border-gray-300 px-4 py-2 text-sm text-gray-600 hover:bg-white"
@@ -138,18 +217,20 @@ export default function PlanReview({ runId, plan, onAction }: Props) {
             Request Changes
           </button>
         )}
-        <button
-          onClick={handleApprove}
-          disabled={loading}
-          className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-green-600 px-4 py-2 text-sm font-medium text-white hover:bg-green-700 disabled:opacity-50"
-        >
-          {loading ? (
-            <RefreshCw className="h-4 w-4 animate-spin" />
-          ) : (
-            <CheckCircle className="h-4 w-4" />
-          )}
-          {loading ? 'Approving...' : 'Approve & Start Development'}
-        </button>
+        {!showRejectForm && !showRefineForm && (
+          <button
+            onClick={handleApprove}
+            disabled={loading}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-green-600 px-4 py-2 text-sm font-medium text-white hover:bg-green-700 disabled:opacity-50"
+          >
+            {loading ? (
+              <RefreshCw className="h-4 w-4 animate-spin" />
+            ) : (
+              <CheckCircle className="h-4 w-4" />
+            )}
+            {loading ? 'Approving...' : 'Approve & Start Development'}
+          </button>
+        )}
       </div>
     </div>
   )

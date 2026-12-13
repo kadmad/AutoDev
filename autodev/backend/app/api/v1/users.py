@@ -23,7 +23,10 @@ async def update_me(
 ):
     if data.name is not None:
         current_user.name = data.name
-    if data.email is not None:
+    if data.email is not None and data.email != current_user.email:
+        taken = await db.scalar(select(User.id).where(User.email == data.email, User.id != current_user.id))
+        if taken:
+            raise HTTPException(status_code=409, detail="That email is already in use")
         current_user.email = data.email
     await db.commit()
     await db.refresh(current_user)

@@ -10,8 +10,9 @@ from app.models.user import User
 from app.models.project import Project
 from app.models.pipeline_run import PipelineRun
 from app.models.plan import Plan
-from app.schemas.pipeline import PlanResponse, PlanApproveRequest, PlanReplanRequest
+from app.schemas.pipeline import PlanResponse, PlanApproveRequest, PlanReplanRequest, PlanRefineRequest
 from app.services.redis_service import publish_stage, enqueue_pipeline
+from app.services.claude_service import run_claude
 
 router = APIRouter()
 
@@ -72,6 +73,8 @@ async def approve_plan(
     plan.approved_at = datetime.utcnow()
     if data.user_edits:
         plan.user_edits = data.user_edits
+    if data.content and data.content.strip():
+        plan.content = data.content.strip()  # Human-edited plan replaces Claude's output
 
     run.status = "developing"
     run.current_stage = "developing"
@@ -122,3 +125,60 @@ async def replan(
     enqueue_pipeline(str(run_id), str(run.project_id))  # re-enqueue rq job
 
     return new_plan
+
+
+@router.post("/pipelines/{run_id}/plan/refine", response_model=PlanResponse)
+async def refine_plan(
+    run_id: UUID,
+    data: PlanRefineRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    run = await _get_run(run_id, current_user, db)
+    if run.status != "plan_review":
+        raise HTTPException(status_code=400, detail="Pipeline is not in plan_review stage")
+
+    result = await db.execute(
+        select(Plan)
+        .where(Plan.pipeline_run_id == run.id)
+        .order_by(Plan.version.desc())
+        .limit(1)
+    )
+    plan = result.scalar_one_or_none()
+    if not plan:
+        raise HTTPException(status_code=404, detail="No plan to refine")
+
+    prompt = f"""You are a software architect. A human reviewer has asked you to update the following implementation plan based on their instructions.
+
+=== CURRENT PLAN ===
+{plan.content}
+=== END OF PLAN ===
+
+=== HUMAN INSTRUCTIONS ===
+{data.instructions}
+=== END OF INSTRUCTIONS ===
+
+Please rewrite the plan incorporating the human's instructions. Keep the same structure and level of detail. Output ONLY the updated plan content — no preamble, no explanation, no markdown fences around the entire output."""
+
+    # Pure text refinement: run in an empty scratch dir with ALL tools disabled so the (user-supplied)
+    # instructions can never make Claude touch the filesystem or run commands.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="autodev-refine-") as scratch:
+        try:
+            updated_content, exit_code, _sid = await run_claude(
+                scratch, prompt, plan_mode=False, disable_tools=True, timeout=180,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"Claude failed to refine the plan: {exc}")
+
+    if exit_code == 124:
+        raise HTTPException(status_code=504, detail="Plan refinement timed out — try shorter instructions")
+    if exit_code != 0 or not updated_content.strip():
+        raise HTTPException(status_code=500, detail="Claude failed to refine the plan")
+
+    plan.content = updated_content.strip()
+    plan.user_edits = data.instructions
+    await db.commit()
+    await db.refresh(plan)
+
+    return plan

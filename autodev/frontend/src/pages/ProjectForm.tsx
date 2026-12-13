@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
-import { projectApi, githubAuthApi, GitConfig } from '../services/api'
+import { useNavigate, useParams, Link } from 'react-router-dom'
+import { projectApi, pipelineApi, githubAuthApi, zohoAuthApi, GitConfig, WorkspacePreview } from '../services/api'
 import GuidanceNote from '../components/GuidanceNote'
 
 const FRONTEND_STACKS = ['react', 'next', 'vue', 'angular']
@@ -27,12 +27,27 @@ export default function ProjectForm() {
     pr_checklist: ['Code reviewed', 'Tests pass', 'Documentation updated'],
     git_provider: '' as '' | 'github' | 'gitlab',
     repo_full_name: '',
+    frontend_repo_full_name: '',
+    backend_repo_full_name: '',
+    frontend_base_branch: '',
+    backend_base_branch: '',
     zoho_portal_name: '',
     zoho_project_id: '',
     zoho_project_name: '',
     server_start_command: '',
     server_port: '',
+    human_intervention: true,
+    workspace_file: '',
+    import_open_tasks: false,
   })
+  const [dirMode, setDirMode] = useState<'dirs' | 'workspace'>('dirs')
+  const [wsPreview, setWsPreview] = useState<WorkspacePreview | null>(null)
+  const [wsLoading, setWsLoading] = useState(false)
+  const [wsError, setWsError] = useState('')
+  const [hadImportOn, setHadImportOn] = useState(false)
+  const [zohoUrl, setZohoUrl] = useState('')
+  const [zohoResolving, setZohoResolving] = useState(false)
+  const [zohoResolveError, setZohoResolveError] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [newChecklistItem, setNewChecklistItem] = useState('')
@@ -76,12 +91,27 @@ export default function ProjectForm() {
           pr_checklist: p.pr_checklist || [],
           git_provider: (p.git_provider as '' | 'github' | 'gitlab') || '',
           repo_full_name: p.repo_full_name || '',
+          frontend_repo_full_name: p.frontend_repo_full_name || '',
+          backend_repo_full_name: p.backend_repo_full_name || '',
+          frontend_base_branch: p.frontend_base_branch || '',
+          backend_base_branch: p.backend_base_branch || '',
           zoho_portal_name: p.zoho_portal_name || '',
           zoho_project_id: p.zoho_project_id || '',
           zoho_project_name: p.zoho_project_name || '',
           server_start_command: p.server_start_command || '',
           server_port: p.server_port ? String(p.server_port) : '',
+          human_intervention: p.human_intervention !== false,
+          workspace_file: p.workspace_file || '',
+          import_open_tasks: p.import_open_tasks === true,
         })
+        setHadImportOn(p.import_open_tasks === true)
+        if (p.zoho_portal_name && p.zoho_project_id) {
+          setZohoUrl(`https://projects.zoho.com/portal/${p.zoho_portal_name}#zp/projects/${p.zoho_project_id}`)
+        }
+        if (p.workspace_file) {
+          setDirMode('workspace')
+          projectApi.getWorkspace(p.id).then((r) => setWsPreview(r.data)).catch(() => {})
+        }
       })
     }
   }, [id, isEdit])
@@ -96,28 +126,88 @@ export default function ProjectForm() {
     }
   }
 
+  const handleResolveZohoUrl = async (url = zohoUrl) => {
+    const trimmed = url.trim()
+    if (!trimmed) return
+    setZohoResolving(true)
+    setZohoResolveError('')
+    try {
+      const { data } = await zohoAuthApi.resolveProjectUrl(trimmed)
+      setForm((prev) => ({
+        ...prev,
+        zoho_portal_name: data.portal,
+        zoho_project_id: data.project_id,
+        zoho_project_name: data.project_name || prev.zoho_project_name,
+      }))
+      setZohoUrl(data.url)
+    } catch (e: any) {
+      setZohoResolveError(e.response?.data?.detail || 'Could not read that Zoho URL')
+      setForm((prev) => ({ ...prev, zoho_portal_name: '', zoho_project_id: '', zoho_project_name: '' }))
+    } finally {
+      setZohoResolving(false)
+    }
+  }
+
+  const clearZohoLink = () => {
+    setZohoUrl('')
+    setZohoResolveError('')
+    setForm((prev) => ({ ...prev, zoho_portal_name: '', zoho_project_id: '', zoho_project_name: '' }))
+  }
+
+  const handleDetectWorkspace = async () => {
+    setWsLoading(true); setWsError(''); setWsPreview(null)
+    try {
+      const r = await projectApi.previewWorkspace(form.workspace_file.trim())
+      setWsPreview(r.data)
+    } catch (e: any) {
+      setWsError(e.response?.data?.detail || 'Could not read the workspace')
+    } finally { setWsLoading(false) }
+  }
+
   const handleSubmit = async () => {
     setLoading(true)
     setError('')
     try {
       const payload = {
         ...form,
-        monolithic_dir: form.monolithic_dir || null,
+        // exactly one way of locating code: a workspace, or directories
+        monolithic_dir: dirMode === 'workspace' ? null : (form.monolithic_dir || null),
+        frontend_dir: dirMode === 'workspace' ? '' : form.frontend_dir,
+        backend_dir: dirMode === 'workspace' ? '' : form.backend_dir,
+        workspace_file: dirMode === 'workspace' ? (form.workspace_file.trim() || null) : null,
+        import_open_tasks: form.import_open_tasks,
         pr_checklist: form.pr_checklist.filter(Boolean),
         git_provider: form.git_provider || null,
         repo_full_name: form.repo_full_name || null,
+        frontend_repo_full_name: form.frontend_repo_full_name || null,
+        backend_repo_full_name: form.backend_repo_full_name || null,
+        frontend_base_branch: form.frontend_base_branch || null,
+        backend_base_branch: form.backend_base_branch || null,
         zoho_portal_name: form.zoho_portal_name || null,
         zoho_project_id: form.zoho_project_id || null,
         zoho_project_name: form.zoho_project_name || null,
         server_start_command: form.server_start_command || null,
         server_port: form.server_port ? parseInt(form.server_port, 10) : null,
+        human_intervention: form.human_intervention,
       }
+      let projectId = id
       if (isEdit && id) {
         await projectApi.update(id, payload)
       } else {
-        await projectApi.create(payload)
+        projectId = (await projectApi.create(payload)).data.id
       }
-      navigate('/projects')
+      // Auto mode: fetch the developer's open Zoho tasks once (saved as "Imported" — never started).
+      // Manual mode fetches nothing. On edit, only when the toggle was just switched on.
+      let importNote = ''
+      if (form.import_open_tasks && projectId && (!isEdit || !hadImportOn)) {
+        try {
+          const r = await pipelineApi.importOpen(projectId)
+          importNote = `Imported ${r.data.imported} open Zoho task(s) from ${r.data.found} found. Open one and press Start when ready.`
+        } catch (ie: any) {
+          importNote = `Project saved, but importing Zoho tasks failed: ${ie.response?.data?.detail || 'unknown error'}. Use "Import from Zoho" on the dashboard to retry.`
+        }
+      }
+      navigate(importNote ? '/' : '/projects', { state: importNote ? { importNote } : undefined })
     } catch (e: any) {
       setError(e.response?.data?.detail || 'Failed to save project')
     } finally {
@@ -136,6 +226,88 @@ export default function ProjectForm() {
       )}
 
       <div className="space-y-6">
+        {/* Pipeline Mode */}
+        <section className="rounded-xl border bg-white p-5">
+          <h2 className="font-semibold mb-1">Pipeline Mode</h2>
+          <p className="text-xs text-gray-500 mb-4">
+            Controls how much human input is required during the pipeline run.
+          </p>
+
+          <div
+            className={`relative rounded-xl border-2 p-4 cursor-pointer transition-all select-none ${
+              form.human_intervention
+                ? 'border-blue-400 bg-blue-50'
+                : 'border-indigo-400 bg-indigo-50'
+            }`}
+            onClick={() => setForm((prev) => ({ ...prev, human_intervention: !prev.human_intervention }))}
+          >
+            {/* Toggle switch */}
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex-1">
+                <div className="flex items-center gap-2 mb-1">
+                  <span className={`text-sm font-semibold ${form.human_intervention ? 'text-blue-800' : 'text-indigo-800'}`}>
+                    {form.human_intervention ? 'Human Intervention Required' : 'Fully Automated'}
+                  </span>
+                  <span className={`text-xs rounded-full px-2 py-0.5 font-medium ${
+                    form.human_intervention
+                      ? 'bg-blue-100 text-blue-700'
+                      : 'bg-indigo-100 text-indigo-700'
+                  }`}>
+                    {form.human_intervention ? 'ON' : 'OFF'}
+                  </span>
+                </div>
+                <p className="text-xs text-gray-600 leading-relaxed">
+                  {form.human_intervention
+                    ? 'Pipeline pauses at plan review, manual testing, and PR confirmation. You control each step.'
+                    : 'Plan is auto-approved. Manual tests skipped. If all Playwright tests pass → PR created automatically. If any fail → you review and decide.'}
+                </p>
+              </div>
+              {/* Visual toggle */}
+              <div className={`shrink-0 mt-0.5 w-11 h-6 rounded-full transition-colors relative ${
+                form.human_intervention ? 'bg-blue-500' : 'bg-indigo-500'
+              }`}>
+                <div className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                  form.human_intervention ? 'translate-x-0.5' : 'translate-x-5'
+                }`} />
+              </div>
+            </div>
+
+            {/* Step indicators */}
+            <div className="mt-3 flex flex-wrap gap-2">
+              {[
+                { label: 'Plan Review',     auto: !form.human_intervention },
+                { label: 'Manual Testing',  auto: !form.human_intervention },
+                { label: 'Playwright Tests',auto: false },
+                { label: 'Create PR',       auto: !form.human_intervention },
+              ].map((step) => (
+                <span
+                  key={step.label}
+                  className={`inline-flex items-center gap-1 text-xs rounded-full border px-2 py-0.5 ${
+                    step.auto
+                      ? 'border-indigo-200 bg-white text-indigo-600'
+                      : 'border-blue-200 bg-white text-blue-600'
+                  }`}
+                >
+                  {step.auto ? (
+                    <svg className="h-3 w-3" viewBox="0 0 12 12" fill="none">
+                      <path d="M2 6.5l2.5 2.5 5.5-5.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+                    </svg>
+                  ) : (
+                    <svg className="h-3 w-3" viewBox="0 0 12 12" fill="none">
+                      <circle cx="6" cy="6" r="4" stroke="currentColor" strokeWidth="1.5"/>
+                      <path d="M6 4v2.5l1.5 1" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round"/>
+                    </svg>
+                  )}
+                  {step.label}
+                  <span className={`font-medium ${step.auto ? 'text-indigo-500' : 'text-blue-500'}`}>
+                    {step.auto ? 'auto' : 'manual'}
+                  </span>
+                </span>
+              ))}
+            </div>
+          </div>
+        </section>
+
         {/* Basic Info */}
         <section className="rounded-xl border bg-white p-5 space-y-4">
           <h2 className="font-semibold">Basic Information</h2>
@@ -160,7 +332,83 @@ export default function ProjectForm() {
           </div>
         </section>
 
+        {/* How the code is located */}
+        <section className="rounded-xl border bg-white p-5">
+          <h2 className="font-semibold mb-1">Code Location</h2>
+          <p className="text-xs text-gray-500 mb-3">
+            Point the project at plain directories, or at a VS Code workspace that holds many repositories
+            (microservices / packages). A task can then change any number of them and gets one PR per changed repository.
+          </p>
+          <div className="inline-flex rounded-lg border overflow-hidden text-sm">
+            {([['dirs', 'Directories'], ['workspace', 'VS Code workspace']] as const).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setDirMode(mode)}
+                className={`px-4 py-1.5 ${dirMode === mode ? 'bg-blue-600 text-white' : 'bg-white text-gray-600 hover:bg-gray-50'}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        {dirMode === 'workspace' && (
+          <section className="rounded-xl border bg-white p-5 space-y-3">
+            <h2 className="font-semibold">VS Code Workspace</h2>
+            <GuidanceNote title="Absolute path to a .code-workspace file">
+              <p>Every folder in the workspace is mapped to the git repository containing it. You can also give a directory that directly contains several repositories.</p>
+              <p>Example: <code>/Users/me/work/backend.code-workspace</code></p>
+            </GuidanceNote>
+            <div className="flex gap-2">
+              <input
+                className="flex-1 rounded-lg border px-3 py-2 text-sm font-mono"
+                value={form.workspace_file}
+                onChange={(e) => { set('workspace_file', e.target.value); setWsPreview(null) }}
+                placeholder="/absolute/path/to/backend.code-workspace"
+              />
+              <button
+                type="button"
+                onClick={handleDetectWorkspace}
+                disabled={!form.workspace_file.trim() || wsLoading}
+                className="rounded-lg border px-4 py-2 text-sm hover:bg-gray-50 disabled:opacity-50"
+              >
+                {wsLoading ? 'Reading…' : 'Detect repositories'}
+              </button>
+            </div>
+            {wsError && <p className="text-sm text-red-600">{wsError}</p>}
+            {wsPreview && (
+              <div className="rounded-lg border bg-gray-50 p-3 text-sm">
+                <div className="font-medium mb-2">{wsPreview.repos.length} repositories</div>
+                {wsPreview.repos.length === 0 && wsPreview.warnings.length === 0 && (
+                  <p className="text-xs text-gray-500">No repositories detected.</p>
+                )}
+                <ul className="space-y-1">
+                  {wsPreview.repos.map((r) => (
+                    <li key={r.path} className="flex items-center justify-between gap-3">
+                      <span className="font-mono">{r.name}</span>
+                      <span className="text-xs text-gray-500 truncate">
+                        {r.repo_full_name ? `${r.provider ?? 'git'}: ${r.repo_full_name}` : 'no origin remote'}
+                        {r.default_branch ? ` · ${r.default_branch}` : ''}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                {wsPreview.warnings.map((w) => (
+                  <p key={w} className="mt-2 text-xs text-amber-700">⚠ {w}</p>
+                ))}
+              </div>
+            )}
+            <p className="text-xs text-gray-400">
+              The planner reads all repositories and names the ones that must change. Only those get an isolated branch,
+              and each repository that actually changed gets its own PR on its own remote. To run Playwright tests,
+              set the server command below to start from inside the repository, e.g. <code>cd my-service && npm start</code>.
+            </p>
+          </section>
+        )}
+
         {/* Directories */}
+        {dirMode === 'dirs' && (
         <section className="rounded-xl border bg-white p-5 space-y-4">
           <h2 className="font-semibold">Project Directories</h2>
           <GuidanceNote title="Absolute Paths Required">
@@ -217,6 +465,7 @@ export default function ProjectForm() {
             </>
           )}
         </section>
+        )}
 
         {/* Tech Stack */}
         <section className="rounded-xl border bg-white p-5 space-y-4">
@@ -370,9 +619,14 @@ export default function ProjectForm() {
             </div>
           )}
 
-          {/* Base branch — always shown */}
+          {/* Base branch — always shown (used as default / monolithic) */}
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Base Branch</label>
+            <label className="block text-sm font-medium text-gray-700 mb-1">
+              Base Branch
+              {!form.monolithic_dir && form.frontend_dir && form.backend_dir && (
+                <span className="ml-1.5 text-xs font-normal text-gray-400">(shared default — override per service below)</span>
+              )}
+            </label>
             <input
               className="w-full rounded-lg border px-3 py-2 text-sm font-mono"
               value={form.base_branch}
@@ -380,53 +634,174 @@ export default function ProjectForm() {
               placeholder="develop"
             />
           </div>
+
+          {/* Per-service git settings — only when separate frontend + backend dirs */}
+          {!form.monolithic_dir && form.frontend_dir && form.backend_dir && (
+            <div className="rounded-lg border border-dashed border-blue-200 bg-blue-50/40 p-4 space-y-4">
+              <p className="text-xs font-semibold text-blue-700 uppercase tracking-wide">
+                Split-Repo Settings
+                <span className="ml-1.5 font-normal normal-case text-blue-500">
+                  — configure when frontend and backend live in separate repositories
+                </span>
+              </p>
+
+              <div className="grid grid-cols-2 gap-4">
+                {/* Backend */}
+                <div className="space-y-3">
+                  <h4 className="text-xs font-semibold text-gray-600 flex items-center gap-1">
+                    <span className="inline-block h-2 w-2 rounded-full bg-orange-400" />
+                    Backend
+                  </h4>
+                  <div>
+                    <label className="block text-xs font-medium text-gray-600 mb-1">Base Branch</label>
+                    <input
+                      className="w-full rounded-lg border px-2.5 py-1.5 text-sm font-mono"
+                      value={form.backend_base_branch}
+                      onChange={(e) => set('backend_base_branch', e.target.value)}
+                      placeholder={form.base_branch || 'develop'}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-gray-600 mb-1">Repository</label>
+                    <input
+                      className="w-full rounded-lg border px-2.5 py-1.5 text-sm font-mono"
+                      value={form.backend_repo_full_name}
+                      onChange={(e) => set('backend_repo_full_name', e.target.value)}
+                      placeholder={form.repo_full_name || 'owner/backend-repo'}
+                    />
+                    <p className="mt-0.5 text-xs text-gray-400">Leave blank to use the shared repo above</p>
+                  </div>
+                </div>
+
+                {/* Frontend */}
+                <div className="space-y-3">
+                  <h4 className="text-xs font-semibold text-gray-600 flex items-center gap-1">
+                    <span className="inline-block h-2 w-2 rounded-full bg-blue-400" />
+                    Frontend
+                  </h4>
+                  <div>
+                    <label className="block text-xs font-medium text-gray-600 mb-1">Base Branch</label>
+                    <input
+                      className="w-full rounded-lg border px-2.5 py-1.5 text-sm font-mono"
+                      value={form.frontend_base_branch}
+                      onChange={(e) => set('frontend_base_branch', e.target.value)}
+                      placeholder={form.base_branch || 'develop'}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-gray-600 mb-1">Repository</label>
+                    <input
+                      className="w-full rounded-lg border px-2.5 py-1.5 text-sm font-mono"
+                      value={form.frontend_repo_full_name}
+                      onChange={(e) => set('frontend_repo_full_name', e.target.value)}
+                      placeholder={form.repo_full_name || 'owner/frontend-repo'}
+                    />
+                    <p className="mt-0.5 text-xs text-gray-400">Leave blank to use the shared repo above</p>
+                  </div>
+                </div>
+              </div>
+
+              {form.backend_repo_full_name && form.frontend_repo_full_name &&
+               form.backend_repo_full_name !== form.frontend_repo_full_name && (
+                <div className="flex items-center gap-2 rounded-lg bg-green-50 border border-green-200 px-3 py-2 text-xs text-green-700">
+                  <span className="h-1.5 w-1.5 rounded-full bg-green-500 shrink-0" />
+                  Two separate PRs will be created — one for each repository.
+                </div>
+              )}
+            </div>
+          )}
         </section>
 
         {/* Zoho Project */}
         <section className="rounded-xl border bg-white p-5 space-y-4">
           <h2 className="font-semibold">Zoho Project</h2>
           <p className="text-xs text-gray-500">
-            Override the global Zoho settings for this project. Leave blank to use the account-level defaults from Settings.
+            Paste the project URL from Zoho Projects. Leave blank to use the account-level defaults from Settings.
           </p>
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Portal Name</label>
-            <input
-              className="w-full rounded-lg border px-3 py-2 text-sm font-mono"
-              value={form.zoho_portal_name}
-              onChange={(e) => set('zoho_portal_name', e.target.value)}
-              placeholder="mycompany"
-            />
+            <label className="block text-sm font-medium text-gray-700 mb-1">Zoho project URL</label>
+            <div className="flex gap-2">
+              <input
+                className="flex-1 rounded-lg border px-3 py-2 text-sm font-mono"
+                value={zohoUrl}
+                onChange={(e) => {
+                  setZohoUrl(e.target.value)
+                  setZohoResolveError('')
+                }}
+                onBlur={() => {
+                  if (zohoUrl.trim() && !(form.zoho_portal_name && form.zoho_project_id && zohoUrl.includes(form.zoho_project_id))) {
+                    handleResolveZohoUrl()
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    handleResolveZohoUrl()
+                  }
+                }}
+                placeholder="https://projects.zoho.com/portal/acme#zp/projects/1234567890"
+              />
+              <button
+                type="button"
+                onClick={() => handleResolveZohoUrl()}
+                disabled={!zohoUrl.trim() || zohoResolving}
+                className="rounded-lg border px-4 py-2 text-sm hover:bg-gray-50 disabled:opacity-50"
+              >
+                {zohoResolving ? 'Reading…' : 'Connect'}
+              </button>
+              {(form.zoho_portal_name || zohoUrl) && (
+                <button
+                  type="button"
+                  onClick={clearZohoLink}
+                  className="rounded-lg border px-3 py-2 text-sm text-gray-500 hover:bg-gray-50"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
             <p className="mt-1 text-xs text-gray-400">
-              From <code>projectsapi.zoho.com/restapi/portal/<strong>mycompany</strong>/</code>
+              Open the project in Zoho and copy the address bar. Connect verifies you can access it with the Zoho
+              account linked in Settings. A task URL from that project works too.
             </p>
+            {zohoResolveError && <p className="mt-2 text-sm text-red-600">{zohoResolveError}</p>}
+            {form.zoho_portal_name && form.zoho_project_id && !zohoResolveError && (
+              <div className="mt-3 rounded-lg border border-green-200 bg-green-50 px-3 py-2 text-sm text-green-900">
+                <div className="font-medium">
+                  Linked{form.zoho_project_name ? `: ${form.zoho_project_name}` : ''}
+                </div>
+                <div className="text-xs text-green-700 mt-0.5 font-mono">
+                  portal/{form.zoho_portal_name} · project {form.zoho_project_id}
+                </div>
+              </div>
+            )}
           </div>
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Project ID</label>
-            <input
-              className="w-full rounded-lg border px-3 py-2 text-sm font-mono"
-              value={form.zoho_project_id}
-              onChange={(e) => set('zoho_project_id', e.target.value)}
-              placeholder="4847260000000000001"
-            />
-            <p className="mt-1 text-xs text-gray-400">
-              Numeric ID from the Zoho Projects URL or API response.
-            </p>
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">
-              Zoho Project Name
-              <span className="ml-1.5 text-xs font-normal text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded">used for routing</span>
-            </label>
-            <input
-              className="w-full rounded-lg border px-3 py-2 text-sm"
-              value={form.zoho_project_name}
-              onChange={(e) => set('zoho_project_name', e.target.value)}
-              placeholder="My Zoho Project"
-            />
-            <p className="mt-1 text-xs text-gray-400">
-              The name of the Zoho project exactly as it appears in Zoho. When a task webhook arrives,
-              AutoDev matches it to this project by Zoho Project ID first, then by this name.
-            </p>
+
+          {/* Existing open tasks */}
+          <div className="border-t pt-4">
+            <label className="block text-sm font-medium text-gray-700 mb-2">Tasks already assigned to you in Zoho</label>
+            <div className="grid grid-cols-2 gap-3">
+              {([
+                [false, 'Manual', 'Nothing is fetched. Add a task by pasting its Zoho URL (Dashboard → Import from Zoho), or let new assignments arrive by webhook.'],
+                [true, 'Auto-import now', `Right after saving, fetch your open tasks from Zoho and list them as "Imported". Nothing starts until you press Start on each.`],
+              ] as const).map(([val, title, desc]) => (
+                <button
+                  key={title}
+                  type="button"
+                  onClick={() => setForm((prev) => ({ ...prev, import_open_tasks: val }))}
+                  className={`text-left rounded-xl border-2 p-3 ${
+                    form.import_open_tasks === val ? 'border-violet-400 bg-violet-50' : 'border-gray-200 hover:bg-gray-50'
+                  }`}
+                >
+                  <div className="text-sm font-semibold">{title}</div>
+                  <p className="mt-1 text-xs text-gray-500 leading-relaxed">{desc}</p>
+                </button>
+              ))}
+            </div>
+            {form.import_open_tasks && (
+              <p className="mt-2 text-xs text-gray-500">
+                Requires Zoho to be connected (Settings). Uses the portal / project above, or your account defaults when blank.
+              </p>
+            )}
           </div>
         </section>
 
@@ -443,10 +818,10 @@ export default function ProjectForm() {
               className="w-full rounded-lg border px-3 py-2 text-sm font-mono"
               value={form.server_start_command}
               onChange={(e) => set('server_start_command', e.target.value)}
-              placeholder="uvicorn main:app --port 8001"
+              placeholder="python manage.py runserver"
             />
             <p className="mt-1 text-xs text-gray-400">
-              Command to start your app's server before running tests. Must bind to the port below.
+              Command to start your app's server before running tests. The port below is appended automatically — don't include it here.
             </p>
           </div>
           <div>
@@ -530,6 +905,28 @@ export default function ProjectForm() {
             {loading ? 'Saving...' : isEdit ? 'Save Changes' : 'Create Project'}
           </button>
         </div>
+
+        {/* Claude Optimization card — only shown when editing an existing project */}
+        {isEdit && id && (
+          <section className="rounded-xl border border-purple-200 bg-purple-50/40 p-5">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="font-semibold text-purple-900">Claude Optimization</h2>
+                <p className="text-sm text-purple-700 mt-1">
+                  Generate <code className="text-xs bg-purple-100 px-1 rounded">CLAUDE.md</code> and slash commands to help
+                  Claude work faster and more accurately in this project.
+                  This is a one-time optional setup per repo directory.
+                </p>
+              </div>
+              <Link
+                to={`/projects/${id}/claude-setup`}
+                className="shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-4 py-2 text-sm text-white hover:bg-purple-700"
+              >
+                Open Claude Setup →
+              </Link>
+            </div>
+          </section>
+        )}
       </div>
     </div>
   )

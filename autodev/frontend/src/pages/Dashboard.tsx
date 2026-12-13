@@ -1,17 +1,78 @@
 import { useState, useEffect, useRef } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import {
   Plus, RefreshCw, ClipboardCheck, GitMerge, FlaskConical,
-  Bell, Square, RotateCcw, ExternalLink, X, ChevronLeft, ChevronRight, Search, Trash2, Archive, ArchiveRestore,
+  Bell, Square, RotateCcw, Play, Download, ExternalLink, X, ChevronLeft, ChevronRight, Search, Trash2, Archive, ArchiveRestore,
 } from 'lucide-react'
 import { pipelineApi, projectApi, PipelineRun, Project, makeWsUrl } from '../services/api'
 import { fmtDateTime } from '../utils/time'
 import StatusBadge from '../components/StatusBadge'
+import TaskNumberBadge from '../components/TaskNumberBadge'
 
 // Gate stages that need human attention
-const ATTENTION_STAGES = ['plan_review', 'testing', 'mr_open'] as const
+const ATTENTION_STAGES = ['plan_review', 'testing', 'pr_open'] as const
 // Active processing stages
 const ACTIVE_STAGES = ['task_received', 'planning', 'developing', 'creating_mr']
+
+// ── Mini stage progress track shown inline in the list ─────────────────────
+const MINI_STAGES = [
+  { id: 'plan',      label: 'Plan',    statuses: ['task_received', 'planning', 'plan_review'] },
+  { id: 'dev',       label: 'Dev',     statuses: ['developing'] },
+  { id: 'test',      label: 'Test',    statuses: ['testing'] },
+  { id: 'pr',        label: 'PR',      statuses: ['creating_mr', 'pr_open'] },
+  { id: 'done',      label: 'Done',    statuses: ['completed'] },
+]
+
+function MiniStageTrack({ status }: { status: string }) {
+  const isFailed = status === 'failed'
+  const isActive = ACTIVE_STAGES.includes(status)
+
+  // Which mini-stage index is current?
+  const currentIdx = MINI_STAGES.findIndex((s) => s.statuses.includes(status))
+
+  return (
+    <div className="flex items-center gap-0.5 mt-1">
+      {MINI_STAGES.map((stage, i) => {
+        const isDone = !isFailed && (currentIdx > i || status === 'completed')
+        const isCurrent = currentIdx === i
+        const dotCls = isFailed && isCurrent
+          ? 'bg-red-400'
+          : isDone
+          ? 'bg-green-400'
+          : isCurrent && isActive
+          ? 'bg-blue-400 animate-pulse'
+          : isCurrent
+          ? 'bg-orange-400 animate-pulse'
+          : 'bg-gray-200'
+        const lineCls = isDone ? 'bg-green-300' : 'bg-gray-200'
+        return (
+          <div key={stage.id} className="flex items-center gap-0.5">
+            <div title={stage.label} className={`h-2 w-2 rounded-full transition-colors ${dotCls}`} />
+            {i < MINI_STAGES.length - 1 && (
+              <div className={`h-px w-4 transition-colors ${lineCls}`} />
+            )}
+          </div>
+        )
+      })}
+      {/* Current stage label */}
+      <span className={`ml-1.5 text-xs font-medium ${
+        isFailed ? 'text-red-400' : isActive ? 'text-blue-500' : 'text-gray-400'
+      }`}>
+        {isFailed ? 'Failed'
+          : status === 'completed' ? 'Done ✓'
+          : status === 'plan_review' ? 'Awaiting plan approval'
+          : status === 'testing' ? 'Awaiting test review'
+          : status === 'pr_open' ? 'PR open'
+          : status === 'planning' ? 'Planning…'
+          : status === 'developing' ? 'Developing…'
+          : status === 'creating_mr' ? 'Creating PR…'
+          : status === 'task_received' ? 'Starting…'
+          : status === 'imported' ? 'Imported — not started'
+          : status}
+      </span>
+    </div>
+  )
+}
 
 const ATTENTION_META: Record<string, {
   label: string; action: string; icon: React.ElementType
@@ -37,9 +98,9 @@ const ATTENTION_META: Record<string, {
     iconCls: 'text-purple-500',
     btnCls: 'bg-purple-600 hover:bg-purple-700',
   },
-  mr_open: {
-    label: 'MR open — review and merge',
-    action: 'View MR',
+  pr_open: {
+    label: 'PR open — review and merge',
+    action: 'View PR',
     icon: GitMerge,
     color: 'indigo',
     border: 'border-indigo-200',
@@ -56,10 +117,15 @@ const FILTER_LABEL: Record<string, string> = {
   failed: 'Failed',
   plan_review: 'Plan Review',
   testing: 'Testing',
-  mr_open: 'MR Open',
+  pr_open: 'PR Open',
 }
 
 export default function Dashboard() {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const [flashNote, setFlashNote] = useState<string | null>(
+    (location.state as { importNote?: string } | null)?.importNote ?? null
+  )
   const [runs, setRuns] = useState<PipelineRun[]>([])
   const [projects, setProjects] = useState<Project[]>([])
   const [loading, setLoading] = useState(true)
@@ -67,6 +133,12 @@ export default function Dashboard() {
   const TRIGGER_EMPTY = { project_id: '', zoho_task_id: '', zoho_task_number: '', zoho_task_title: '' }
   const [triggerData, setTriggerData] = useState(TRIGGER_EMPTY)
   const [triggering, setTriggering] = useState(false)
+  // Import existing Zoho tasks (saved as "Imported" — nothing starts until the developer presses Start)
+  const [showImport, setShowImport] = useState(false)
+  const [importProject, setImportProject] = useState('')
+  const [importUrl, setImportUrl] = useState('')
+  const [importBusy, setImportBusy] = useState<'url' | 'open' | null>(null)
+  const [importMsg, setImportMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [actionLoading, setActionLoading] = useState<string | null>(null)
   const [cleaningUp, setCleaningUp] = useState(false)
   const [archiveMode, setArchiveMode] = useState(false)
@@ -87,8 +159,9 @@ export default function Dashboard() {
   const wsRef = useRef<WebSocket | null>(null)
   const carouselRef = useRef<HTMLDivElement | null>(null)
 
-  const fetchData = async (archived = archiveMode) => {
-    setLoading(true)
+  // silent=true skips the loading spinner — used for background WS-triggered refreshes
+  const fetchData = async (archived = archiveMode, silent = false) => {
+    if (!silent) setLoading(true)
     try {
       const [runsResp, projResp] = await Promise.all([
         pipelineApi.list(archived),
@@ -99,7 +172,7 @@ export default function Dashboard() {
     } catch (e) {
       console.error(e)
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }
 
@@ -120,24 +193,23 @@ export default function Dashboard() {
           setRuns((prev) => {
             const exists = prev.some((r) => r.id === msg.run_id)
             if (exists) {
+              // Known pipeline — update status in-place, no spinner
               return prev.map((r) =>
                 r.id === msg.run_id
                   ? { ...r, status: msg.status, current_stage: msg.stage }
                   : r
               )
             }
-            fetchData()
+            // New pipeline (e.g. just arrived from Zoho webhook) — silent refresh
+            fetchData(false, true)
             return prev
           })
         }
       } catch { /* ignore */ }
     }
 
-    // Fall back to polling if WS fails or drops
-    const startPolling = () => {
-      const interval = setInterval(fetchData, 10000)
-      return interval
-    }
+    // Silent fallback poll every 60 s — only kicks in if WS drops
+    const startPolling = () => setInterval(() => fetchData(false, true), 60000)
     let pollInterval: ReturnType<typeof setInterval> | null = null
     ws.onerror = () => { pollInterval = startPolling() }
     ws.onclose = () => { if (!pollInterval) pollInterval = startPolling() }
@@ -145,8 +217,8 @@ export default function Dashboard() {
     return () => { ws.close(); if (pollInterval) clearInterval(pollInterval) }
   }, [])
 
-  // Re-fetch when archive mode changes
-  useEffect(() => { fetchData(archiveMode) }, [archiveMode])
+  // Re-fetch when archive mode changes (silent — no spinner flicker)
+  useEffect(() => { fetchData(archiveMode, true) }, [archiveMode])
 
   // Reset page + clear selection when filter, search, or page size changes
   useEffect(() => { setPage(0); setSelectedIds(new Set()) }, [filterKey, searchQuery, pageSize, archiveMode])
@@ -157,7 +229,7 @@ export default function Dashboard() {
   )
 
   const TERMINAL = ['completed', 'failed']
-  const GATES = ['plan_review', 'testing', 'mr_open']
+  const GATES = ['plan_review', 'testing', 'pr_open']
   const stats = {
     total: runs.length,
     active: runs.filter((r) => !TERMINAL.includes(r.status) && !GATES.includes(r.status)).length,
@@ -193,6 +265,47 @@ export default function Dashboard() {
       await fetchData()
     } catch (e) { console.error(e) }
     finally { setTriggering(false) }
+  }
+
+  const detail = (e: unknown, fallback: string) =>
+    (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail || fallback
+
+  const closeImport = () => { setShowImport(false); setImportUrl(''); setImportMsg(null) }
+
+  const handleImportUrl = async () => {
+    setImportBusy('url'); setImportMsg(null)
+    try {
+      const { data } = await pipelineApi.importUrl(importProject, importUrl.trim())
+      setImportUrl('')
+      setImportMsg({ ok: true, text: `Imported "${data.zoho_task_title || 'task'}". Open it from the list and press Start when ready.` })
+      await fetchData()
+    } catch (e) { setImportMsg({ ok: false, text: detail(e, 'Could not import that task') }) }
+    finally { setImportBusy(null) }
+  }
+
+  const handleImportOpen = async () => {
+    setImportBusy('open'); setImportMsg(null)
+    try {
+      const { data } = await pipelineApi.importOpen(importProject)
+      setImportMsg({
+        ok: true,
+        text: `Found ${data.found} open task(s): ${data.imported} imported, ${data.skipped_existing} already in AutoDev.`
+          + (data.warnings.length ? ` ${data.warnings.join(' ')}` : ''),
+      })
+      await fetchData()
+    } catch (e) { setImportMsg({ ok: false, text: detail(e, 'Could not fetch open tasks') }) }
+    finally { setImportBusy(null) }
+  }
+
+  const handleStart = async (runId: string) => {
+    setActionLoading(runId + ':start')
+    try {
+      await pipelineApi.start(runId)
+      setRuns((prev) =>
+        prev.map((r) => r.id === runId ? { ...r, status: 'task_received', current_stage: 'task_received', error_message: undefined } : r)
+      )
+    } catch (e) { console.error(e) }
+    finally { setActionLoading(null) }
   }
 
   const handleStop = async (runId: string) => {
@@ -269,6 +382,17 @@ export default function Dashboard() {
     try {
       await pipelineApi.unarchivePipeline(runId)
       setRuns((prev) => prev.filter((r) => r.id !== runId))
+    } catch (e) { console.error(e) }
+    finally { setActionLoading(null) }
+  }
+
+  const handleToggleHumanIntervention = async (runId: string) => {
+    setActionLoading(runId + ':hi')
+    try {
+      const resp = await pipelineApi.toggleHumanIntervention(runId)
+      setRuns((prev) =>
+        prev.map((r) => r.id === runId ? { ...r, human_intervention: resp.data.human_intervention } : r)
+      )
     } catch (e) { console.error(e) }
     finally { setActionLoading(null) }
   }
@@ -466,6 +590,15 @@ export default function Dashboard() {
           )}
           {!archiveMode && (
             <button
+              onClick={() => { setImportProject((p) => p || projects[0]?.id || ''); setShowImport(true) }}
+              className="flex items-center gap-1 rounded-lg border border-violet-200 px-3 py-2 text-sm text-violet-700 hover:bg-violet-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Import from Zoho
+            </button>
+          )}
+          {!archiveMode && (
+            <button
               onClick={() => setShowTrigger(true)}
               className="flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-2 text-sm text-white hover:bg-blue-700"
             >
@@ -563,6 +696,69 @@ export default function Dashboard() {
               </button>
             )
           })}
+        </div>
+      )}
+
+      {flashNote && (
+        <div className="mb-4 flex items-start justify-between gap-3 rounded-lg border border-violet-200 bg-violet-50 px-4 py-3 text-sm text-violet-900">
+          <span>{flashNote}</span>
+          <button onClick={() => { setFlashNote(null); navigate('.', { replace: true, state: null }) }} className="text-violet-500 hover:text-violet-700">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Import from Zoho Modal */}
+      {showImport && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+          <div className="bg-white rounded-xl p-6 w-full max-w-lg shadow-xl">
+            <div className="flex items-center justify-between mb-1">
+              <h2 className="text-lg font-semibold">Import existing Zoho tasks</h2>
+              <button onClick={closeImport} className="text-gray-400 hover:text-gray-600"><X className="h-5 w-5" /></button>
+            </div>
+            <p className="text-xs text-gray-500 mb-4">
+              Imported tasks are only saved — nothing runs until you open one and press <b>Start</b>.
+            </p>
+            <label className="block text-sm font-medium text-gray-700 mb-1">Project</label>
+            <select
+              className="w-full rounded-lg border px-3 py-2 text-sm mb-4"
+              value={importProject}
+              onChange={(e) => setImportProject(e.target.value)}
+            >
+              <option value="">Select project...</option>
+              {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+
+            <label className="block text-sm font-medium text-gray-700 mb-1">Paste a task URL</label>
+            <div className="flex gap-2 mb-4">
+              <input
+                className="flex-1 rounded-lg border px-3 py-2 text-sm"
+                value={importUrl}
+                onChange={(e) => setImportUrl(e.target.value)}
+                placeholder="https://projects.zoho.com/portal/acme#zp/projects/123/tasks/456"
+              />
+              <button
+                onClick={handleImportUrl}
+                disabled={!importProject || !importUrl.trim() || importBusy !== null}
+                className="rounded-lg bg-violet-600 px-4 py-2 text-sm text-white hover:bg-violet-700 disabled:opacity-50"
+              >
+                {importBusy === 'url' ? 'Importing…' : 'Import'}
+              </button>
+            </div>
+
+            <div className="border-t pt-4">
+              <button
+                onClick={handleImportOpen}
+                disabled={!importProject || importBusy !== null}
+                className="w-full rounded-lg border border-violet-300 px-4 py-2 text-sm text-violet-700 hover:bg-violet-50 disabled:opacity-50"
+              >
+                {importBusy === 'open' ? 'Fetching…' : 'Fetch all my open tasks for this project'}
+              </button>
+            </div>
+            {importMsg && (
+              <p className={`mt-3 text-sm ${importMsg.ok ? 'text-green-700' : 'text-red-600'}`}>{importMsg.text}</p>
+            )}
+          </div>
         </div>
       )}
 
@@ -801,9 +997,7 @@ export default function Dashboard() {
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2">
                         {run.zoho_task_number && (
-                          <span className="inline-flex shrink-0 items-center rounded-full bg-blue-50 border border-blue-200 px-2 py-0.5 text-xs font-mono font-medium text-blue-700">
-                            #{run.zoho_task_number}
-                          </span>
+                          <TaskNumberBadge number={run.zoho_task_number} />
                         )}
                         <Link
                           to={`/pipelines/${run.id}`}
@@ -820,7 +1014,23 @@ export default function Dashboard() {
                     </td>
                     <td className="px-4 py-3 text-gray-500">{project?.name || '—'}</td>
                     <td className="px-4 py-3">
-                      <StatusBadge status={run.status} />
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <StatusBadge status={run.status} />
+                        <button
+                          onClick={(e) => { e.preventDefault(); handleToggleHumanIntervention(run.id) }}
+                          disabled={actionLoading === run.id + ':hi'}
+                          title={run.human_intervention !== false ? 'Human intervention ON — click to set auto' : 'Auto mode — click to require human'}
+                          className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-xs font-medium transition-colors disabled:opacity-40 ${
+                            run.human_intervention !== false
+                              ? 'border-blue-200 bg-blue-50 text-blue-600 hover:bg-blue-100'
+                              : 'border-indigo-200 bg-indigo-50 text-indigo-600 hover:bg-indigo-100'
+                          }`}
+                        >
+                          {run.human_intervention !== false ? '👤' : '⚡'}
+                        </button>
+                      </div>
+                      {/* Real-time mini stage progress — updates instantly via WS */}
+                      <MiniStageTrack status={run.status} />
                     </td>
                     <td className="px-4 py-3 text-gray-500 whitespace-nowrap">
                       {fmtDateTime(run.created_at)}
@@ -859,6 +1069,16 @@ export default function Dashboard() {
                           >
                             <RotateCcw className="h-3 w-3" />
                             {loadingRestart ? '…' : 'Restart'}
+                          </button>
+                        )}
+                        {run.status === 'imported' && !archiveMode && (
+                          <button
+                            onClick={() => handleStart(run.id)}
+                            disabled={actionLoading === run.id + ':start'}
+                            className="flex items-center gap-1 rounded-lg bg-violet-600 px-2 py-1 text-xs font-medium text-white hover:bg-violet-700 disabled:opacity-50"
+                          >
+                            <Play className="h-3 w-3" />
+                            {actionLoading === run.id + ':start' ? '…' : 'Start'}
                           </button>
                         )}
                         {/* Review button for gate stages */}
@@ -1056,9 +1276,10 @@ function AttentionCard({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5 min-w-0">
             {run.zoho_task_number && (
-              <span className="shrink-0 rounded-full bg-white/70 border border-current px-1.5 py-0.5 text-xs font-mono font-medium opacity-80">
-                #{run.zoho_task_number}
-              </span>
+              <TaskNumberBadge
+                number={run.zoho_task_number}
+                className="shrink-0 inline-flex items-center gap-1 rounded-full bg-white/70 border border-current px-1.5 py-0.5 text-xs font-mono font-medium opacity-80 hover:opacity-100"
+              />
             )}
             <p className="font-semibold text-gray-900 truncate text-sm">
               {run.zoho_task_title || `Run ${run.id.slice(0, 8)}`}

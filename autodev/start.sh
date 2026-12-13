@@ -21,9 +21,9 @@ if [ ! -d "venv" ]; then
   ./venv/bin/pip install -r requirements.txt -q
 fi
 
-./venv/bin/uvicorn app.main:app --reload --port 8000 &
+./api_watchdog.sh &
 BACKEND_PID=$!
-echo "  Backend PID: $BACKEND_PID"
+echo "  API watchdog PID: $BACKEND_PID (auto-restarts uvicorn if it sticks)"
 cd ..
 
 # 3. Start rq worker

@@ -5,21 +5,37 @@ from sqlalchemy.orm import selectinload
 from uuid import UUID
 from typing import List, Optional
 from pydantic import BaseModel
+import asyncio
+import os
 
 from app.database import get_db
 from app.dependencies import get_current_user
-from app.models.user import User
+from app.models.user import User, ZohoConfig
 from app.models.project import Project
 from app.models.pipeline_run import PipelineRun
 from app.models.agent_run import AgentRun
+from app.models.plan import Plan
+from app.models.test_result import TestResult
+from app.models.merge_request import MergeRequest
 from app.schemas.pipeline import (
     PipelineTriggerRequest,
+    ImportUrlRequest,
+    ImportOpenRequest,
     PipelineRunResponse,
     PipelineRunSummary,
 )
-from app.services.redis_service import enqueue_pipeline
+from app.services.zoho_service import fetch_open_tasks, fetch_task, parse_task_url, ZohoImportError, mark_task_in_progress
+from app.services.redis_service import (
+    enqueue_pipeline, set_cancelled, clear_cancelled, kill_registered_processes,
+    run_lock_held, queued_run_ids, publish_stage, publish_log, publish_pipeline_event,
+)
 
 router = APIRouter()
+
+# ── Manual test server management ─────────────────────────────────────────────
+# Tracks servers started on-demand for manual testing. Lives in the FastAPI
+# process; survives across requests within the same server session.
+_test_servers: dict[str, asyncio.subprocess.Process] = {}
 
 
 # ── Collection routes (no path param) — MUST come before /{run_id} routes ──
@@ -66,12 +82,242 @@ async def trigger_pipeline(
         zoho_task_description=data.zoho_task_description,
         status="task_received",
         current_stage="task_received",
+        human_intervention=project.human_intervention,
     )
     db.add(run)
     await db.commit()
+    # PipelineRunSummary serialises `merge_requests`: load it eagerly (a lazy load during response
+    # validation raises MissingGreenlet and turned every successful trigger into a 500).
     await db.refresh(run)
+    await db.refresh(run, attribute_names=["merge_requests"])
+    try:
+        await mark_task_in_progress(
+            db,
+            user_id=current_user.id,
+            zoho_task_id=run.zoho_task_id,
+            portal_name=project.zoho_portal_name,
+            project_id=project.zoho_project_id,
+            comment="AutoDev: pipeline started — status set to In Progress.",
+        )
+    except Exception as exc:  # noqa: BLE001
+        publish_log(str(run.id), f"[Trigger] Could not set Zoho In Progress: {exc}")
     enqueue_pipeline(str(run.id), str(project.id))
     return run
+
+
+# ── Importing existing Zoho tasks (saved as "imported" — never started automatically) ──
+
+async def _zoho_config_for(db: AsyncSession, user: User) -> ZohoConfig:
+    config = (await db.execute(select(ZohoConfig).where(ZohoConfig.user_id == user.id))).scalar_one_or_none()
+    if not config:
+        raise HTTPException(status_code=400, detail="Zoho is not connected. Connect Zoho in Settings first.")
+    return config
+
+
+def _zoho_scope(project: Project) -> tuple[Optional[str], Optional[str]]:
+    """Per-project portal/project override — only when BOTH are set (else the account-level config)."""
+    if project.zoho_portal_name and project.zoho_project_id:
+        return project.zoho_portal_name, project.zoho_project_id
+    return None, None
+
+
+async def _owned_project(db: AsyncSession, user: User, project_id: UUID) -> Project:
+    project = (await db.execute(
+        select(Project).where(Project.id == project_id, Project.user_id == user.id)
+    )).scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return project
+
+
+async def _import_task(db: AsyncSession, project: Project, user: User, task: dict) -> Optional[PipelineRun]:
+    """Create an 'imported' run for a normalised Zoho task unless this project already has one."""
+    existing = (await db.execute(
+        select(PipelineRun.id).where(
+            PipelineRun.project_id == project.id, PipelineRun.zoho_task_id == task["task_id"]
+        ).limit(1)
+    )).scalar_one_or_none()
+    if existing:
+        return None
+    run = PipelineRun(
+        project_id=project.id,
+        triggered_by_user_id=user.id,
+        zoho_task_id=task["task_id"],
+        zoho_task_number=task.get("task_number") or None,
+        zoho_task_title=task.get("title") or f"Zoho task {task['task_id']}",
+        zoho_task_description=task.get("description") or task.get("title") or "",
+        status="imported",
+        current_stage="imported",
+        human_intervention=project.human_intervention,
+    )
+    db.add(run)
+    return run
+
+
+@router.post("/pipelines/import-open")
+async def import_open_tasks(
+    data: ImportOpenRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fetch the developer's open Zoho tasks for the project and save them as 'imported' runs."""
+    project = await _owned_project(db, current_user, data.project_id)
+    config = await _zoho_config_for(db, current_user)
+    try:
+        portal, zpid = _zoho_scope(project)
+        tasks, warnings = await fetch_open_tasks(config, db, portal=portal, project_id=zpid)
+    except ZohoImportError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    created = []
+    for t in tasks:
+        run = await _import_task(db, project, current_user, t)
+        if run:
+            created.append(run)
+    await db.commit()
+    for run in created:
+        publish_pipeline_event(str(current_user.id), str(run.id), "imported", "imported")
+    return {
+        "found": len(tasks),
+        "imported": len(created),
+        "skipped_existing": len(tasks) - len(created),
+        "warnings": warnings,
+    }
+
+
+@router.post("/pipelines/import-url", status_code=201)
+async def import_task_by_url(
+    data: ImportUrlRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Import one existing Zoho task by pasting its URL (saved as 'imported', not started)."""
+    try:
+        ref = parse_task_url(data.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    project = await _owned_project(db, current_user, data.project_id)
+    # The URL names its Zoho project: route to whichever of the user's projects maps to it.
+    if ref["project_id"] and project.zoho_project_id and ref["project_id"] != str(project.zoho_project_id):
+        other = (await db.execute(
+            select(Project).where(
+                Project.user_id == current_user.id, Project.zoho_project_id == ref["project_id"]
+            ).limit(1)
+        )).scalar_one_or_none()
+        if not other:
+            raise HTTPException(
+                status_code=400,
+                detail="That task belongs to a different Zoho project than the one selected here.",
+            )
+        project = other
+    config = await _zoho_config_for(db, current_user)
+    try:
+        portal, zpid = _zoho_scope(project)
+        task = await fetch_task(config, db, ref["task_id"], portal=portal, project_id=zpid or ref["project_id"])
+    except ZohoImportError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    run = await _import_task(db, project, current_user, task)
+    if not run:
+        raise HTTPException(status_code=409, detail="That task is already in AutoDev.")
+    await db.commit()
+    await db.refresh(run)
+    await db.refresh(run, attribute_names=["merge_requests"])
+    publish_pipeline_event(str(current_user.id), str(run.id), "imported", "imported")
+    return PipelineRunSummary.model_validate(run, from_attributes=True)
+
+
+@router.post("/pipelines/{run_id}/start", response_model=PipelineRunSummary)
+async def start_imported_pipeline(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Start an imported task: it enters the normal pipeline (planning first)."""
+    result = await db.execute(
+        select(PipelineRun).join(Project).where(
+            PipelineRun.id == run_id, Project.user_id == current_user.id
+        )
+    )
+    run = result.scalar_one_or_none()
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+    if run.status != "imported":
+        raise HTTPException(status_code=409, detail="Only imported tasks can be started this way.")
+
+    project = await db.get(Project, run.project_id)
+    # Flip Zoho to In Progress immediately — don't wait for the worker to reach planning
+    zoho_note = None
+    try:
+        confirmed = await mark_task_in_progress(
+            db,
+            user_id=current_user.id,
+            zoho_task_id=run.zoho_task_id,
+            portal_name=project.zoho_portal_name if project else None,
+            project_id=project.zoho_project_id if project else None,
+            comment="AutoDev: you started this task — status set to In Progress.",
+        )
+        if confirmed:
+            zoho_note = confirmed
+            publish_log(str(run.id), f"[Start] Zoho status → {confirmed!r}")
+    except Exception as exc:  # noqa: BLE001 — starting the pipeline matters more than Zoho
+        publish_log(str(run.id), f"[Start] Could not set Zoho In Progress: {exc}")
+
+    run.status = "task_received"
+    run.current_stage = "task_received"
+    run.error_message = None
+    await db.commit()
+    await db.refresh(run)
+    await db.refresh(run, attribute_names=["merge_requests"])
+    enqueue_pipeline(str(run.id), str(run.project_id))
+    publish_pipeline_event(str(current_user.id), str(run.id), "task_received", "task_received")
+    # Attach a non-persisted hint for the UI (response model may ignore unknown fields — fine)
+    return run
+
+
+@router.patch("/pipelines/{run_id}/human-intervention")
+async def toggle_human_intervention(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(
+        select(PipelineRun).join(Project).where(
+            PipelineRun.id == run_id, Project.user_id == current_user.id
+        )
+    )
+    run = result.scalar_one_or_none()
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+    run.human_intervention = not run.human_intervention
+    await db.commit()
+
+    # If switched to automatic while paused at a human gate, auto-advance
+    if not run.human_intervention:
+        from datetime import datetime
+        if run.status == "plan_review":
+            # Auto-approve the latest plan and move to developing
+            plan_result = await db.execute(
+                select(Plan)
+                .where(Plan.pipeline_run_id == run.id)
+                .order_by(Plan.version.desc())
+                .limit(1)
+            )
+            plan = plan_result.scalar_one_or_none()
+            if plan and not plan.approved_at:
+                plan.approved_at = datetime.utcnow()
+            # Transition to developing so the orchestrator has a stage to pick up
+            run.status = "developing"
+            run.current_stage = "developing"
+            await db.commit()
+            enqueue_pipeline(str(run.id), str(run.project_id))
+
+        elif run.status in ("testing", "test_review"):
+            # Transition to creating_mr so orchestrator advances past test gate
+            run.status = "creating_mr"
+            run.current_stage = "creating_mr"
+            await db.commit()
+            enqueue_pipeline(str(run.id), str(run.project_id))
+
+    return {"human_intervention": run.human_intervention}
 
 
 class BulkDeleteRequest(BaseModel):
@@ -186,10 +432,31 @@ async def get_pipeline_diff(
 
     proj_result = await db.execute(select(Project).where(Project.id == run.project_id))
     project = proj_result.scalar_one_or_none()
-    project_dir = project.backend_dir or project.frontend_dir or "/tmp"
 
     from app.services.github_service import get_changed_files
-    files = await get_changed_files(project_dir)
+    # Prefer the run's isolated worktree; otherwise look at every configured project directory
+    # (monolithic, or backend + frontend for split projects) and merge the results.
+    is_ws = bool(run.workspace_repos)
+    if is_ws:
+        dirs = [e["worktree_path"] for e in run.workspace_repos if os.path.isdir(e.get("worktree_path", ""))]
+    elif run.worktree_path and os.path.isdir(run.worktree_path):
+        dirs = [run.worktree_path]
+    else:
+        dirs = [d for d in dict.fromkeys(
+            [project.monolithic_dir, project.backend_dir, project.frontend_dir]
+        ) if d and os.path.isdir(d)]
+    files = []
+    seen = set()
+    for d in dirs:
+        for f in await get_changed_files(d):
+            prefixed = len(dirs) > 1 or is_ws
+            key = (d if prefixed else "", f["path"])
+            if key in seen:
+                continue
+            seen.add(key)
+            if prefixed:
+                f = {**f, "path": f"{os.path.basename(d.rstrip('/'))}/{f['path']}"}
+            files.append(f)
 
     total_add = sum(f["additions"] for f in files)
     total_del = sum(f["deletions"] for f in files)
@@ -214,6 +481,7 @@ async def get_pipeline(
             selectinload(PipelineRun.agent_runs),
             selectinload(PipelineRun.test_results),
             selectinload(PipelineRun.merge_requests),
+            selectinload(PipelineRun.project),
         )
         .join(Project)
         .where(PipelineRun.id == run_id, Project.user_id == current_user.id)
@@ -221,7 +489,19 @@ async def get_pipeline(
     run = result.scalar_one_or_none()
     if not run:
         raise HTTPException(status_code=404, detail="Pipeline run not found")
-    return run
+    resp = PipelineRunResponse.model_validate(run)
+    resp.server_port = run.project.server_port if run.project else None
+    # Compute the active test server URL when the pipeline is at the testing/test_review gate
+    if (
+        run.status in ("testing", "test_review")
+        and run.project
+        and run.project.server_port
+        and run.project.server_start_command
+    ):
+        from app.agents.orchestrator import _get_run_port
+        run_port = _get_run_port(str(run.id), run.project.server_port)
+        resp.test_server_url = f"http://localhost:{run_port}"
+    return resp
 
 
 @router.post("/pipelines/{run_id}/cancel")
@@ -240,18 +520,64 @@ async def cancel_pipeline(
         raise HTTPException(status_code=404, detail="Pipeline run not found")
     if run.status in ("completed", "failed"):
         raise HTTPException(status_code=400, detail="Pipeline already finished")
+
+    rid = str(run.id)
+    # 1. Flag the run so the orchestrator stops at its next checkpoint and won't advance stages
+    set_cancelled(rid)
+    # 2. Kill any Claude / agent subprocess currently working on it
+    killed = kill_registered_processes(rid)
+    # 3. Mark it failed immediately so the UI reflects the cancel
     run.status = "failed"
     run.error_message = "Cancelled by user"
     await db.commit()
-    return {"status": "cancelled"}
+
+    # 4. Tear down the test server + worktree. If a worker job is active it does this itself when it
+    #    notices the cancel; for runs parked at a human gate nothing is running, so do it here.
+    project = await db.scalar(select(Project).where(Project.id == run.project_id))
+    if project and not run_lock_held(rid):
+        from app.agents.orchestrator import cleanup_run_resources
+        await cleanup_run_resources(run, project)
+        run.worktree_path = None
+        await db.commit()
+
+    publish_stage(rid, "failed")
+    publish_log(rid, f"[Orchestrator] Pipeline cancelled by user ({killed} process group(s) stopped)")
+    if project:
+        publish_pipeline_event(str(project.user_id), rid, "failed", "failed")
+    return {"status": "cancelled", "processes_stopped": killed}
+
+
+async def _drop_workspace(run: PipelineRun):
+    """Remove a workspace run's per-repo worktrees/branches and forget them (no-op for other runs)."""
+    if run.workspace_repos:
+        from app.services.workspace import cleanup_workspace
+        await cleanup_workspace(run.workspace_repos, run.worktree_path)
+        run.workspace_repos = None
+
+
+def _ensure_not_running(run: PipelineRun):
+    """409 if a worker job for this run is queued or executing (prevents duplicate pipelines)."""
+    rid = str(run.id)
+    if run_lock_held(rid) or rid in queued_run_ids():
+        raise HTTPException(
+            status_code=409,
+            detail="This pipeline is already running or queued. Cancel it first, or wait for it to finish.",
+        )
+
+
+class ResumeRequest(BaseModel):
+    from_state: str = "planning"  # "planning" | "developing" | "testing"
 
 
 @router.post("/pipelines/{run_id}/resume")
 async def resume_pipeline(
     run_id: UUID,
+    data: ResumeRequest = ResumeRequest(),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    import os
+
     result = await db.execute(
         select(PipelineRun)
         .join(Project)
@@ -260,14 +586,118 @@ async def resume_pipeline(
     run = result.scalar_one_or_none()
     if not run:
         raise HTTPException(status_code=404, detail="Pipeline run not found")
-    if run.status not in ("failed",):
-        raise HTTPException(status_code=400, detail="Only failed pipelines can be resumed")
-    run.status = "task_received"
-    run.current_stage = "task_received"
+    if run.status not in ("failed", "completed"):
+        raise HTTPException(status_code=400, detail="Only failed or completed pipelines can be resumed")
+    _ensure_not_running(run)
+
+    from_state = data.from_state
+    if from_state not in ("planning", "developing", "testing"):
+        raise HTTPException(status_code=400, detail="from_state must be one of: planning, developing, testing")
+
+    # Validate prerequisites for each resume state
+    if from_state == "developing":
+        plan = await db.scalar(select(Plan).where(Plan.pipeline_run_id == run.id).limit(1))
+        if not plan:
+            raise HTTPException(status_code=400, detail="No plan exists — cannot resume from developing")
+
+    if from_state == "testing":
+        agent_run = await db.scalar(select(AgentRun).where(AgentRun.pipeline_run_id == run.id).limit(1))
+        if not agent_run:
+            raise HTTPException(status_code=400, detail="No agent runs exist — cannot resume from testing")
+        if not run.worktree_path or not os.path.isdir(run.worktree_path):
+            raise HTTPException(
+                status_code=400,
+                detail="Code worktree is no longer available — resume from developing instead"
+            )
+
+    # Clear data based on chosen state
+    if from_state == "planning":
+        await db.execute(delete(Plan).where(Plan.pipeline_run_id == run.id))
+        await db.execute(delete(AgentRun).where(AgentRun.pipeline_run_id == run.id))
+        await db.execute(delete(TestResult).where(TestResult.pipeline_run_id == run.id))
+        await db.execute(delete(MergeRequest).where(MergeRequest.pipeline_run_id == run.id))
+        await _drop_workspace(run)
+        run.status = "task_received"
+        run.current_stage = "task_received"
+        run.feature_branch = None
+        run.worktree_path = None
+        run.worktree_branch = None
+
+    elif from_state == "developing":
+        # Clean up existing worktree directory before resetting, so _create_worktree
+        # can recreate it cleanly on the next run (same path derived from run_id).
+        if run.workspace_repos:
+            await _drop_workspace(run)
+        elif run.worktree_path:
+            import shutil
+            if os.path.isdir(run.worktree_path):
+                shutil.rmtree(run.worktree_path, ignore_errors=True)
+        await db.execute(delete(AgentRun).where(AgentRun.pipeline_run_id == run.id))
+        await db.execute(delete(TestResult).where(TestResult.pipeline_run_id == run.id))
+        await db.execute(delete(MergeRequest).where(MergeRequest.pipeline_run_id == run.id))
+        run.status = "developing"
+        run.current_stage = "developing"
+        run.feature_branch = None
+        run.worktree_path = None
+        run.worktree_branch = None
+
+    elif from_state == "testing":
+        await db.execute(delete(TestResult).where(TestResult.pipeline_run_id == run.id))
+        await db.execute(delete(MergeRequest).where(MergeRequest.pipeline_run_id == run.id))
+        run.status = "testing"
+        run.current_stage = "testing"
+        # Keep worktree_path/worktree_branch — code is still there
+
     run.error_message = None
     await db.commit()
+    clear_cancelled(str(run.id))
     enqueue_pipeline(str(run.id), str(run.project_id))
-    return {"status": "resumed"}
+    return {"status": "resumed", "from_state": from_state}
+
+
+@router.post("/pipelines/{run_id}/continue")
+async def continue_pipeline(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Resume a stopped/stuck pipeline from its current stage without clearing any data.
+    Unlike /resume, this does NOT delete plans, agent runs, or test results — Claude
+    can pick up from the saved session ID if one exists.
+    """
+    result = await db.execute(
+        select(PipelineRun)
+        .join(Project)
+        .where(PipelineRun.id == run_id, Project.user_id == current_user.id)
+    )
+    run = result.scalar_one_or_none()
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+    if run.status == "completed":
+        raise HTTPException(status_code=400, detail="Pipeline already completed")
+    _ensure_not_running(run)
+
+    # Determine which stage to restore to
+    # If currently failed, restore to current_stage (where it actually stopped)
+    restore_status = run.status
+    if run.status == "failed":
+        restore_status = run.current_stage or "task_received"
+        # Guard: don't restore to a terminal / invalid stage
+        valid_resume_stages = {
+            "task_received", "planning", "plan_review",
+            "developing", "testing", "test_review",
+            "creating_mr", "pr_open", "mr_open",
+        }
+        if restore_status not in valid_resume_stages:
+            restore_status = "task_received"
+
+    run.status = restore_status
+    run.error_message = None
+    await db.commit()
+    clear_cancelled(str(run.id))
+    enqueue_pipeline(str(run.id), str(run.project_id))
+    return {"status": "continued", "stage": restore_status}
 
 
 @router.delete("/pipelines/{run_id}", status_code=204)
@@ -341,3 +771,117 @@ async def get_pipeline_logs(
     )
     agents = result.scalars().all()
     return [{"agent_type": a.agent_type, "output_log": a.output_log, "status": a.status} for a in agents]
+
+
+# ── Manual test server start / stop ───────────────────────────────────────────
+
+async def _get_run_and_project(run_id: UUID, user: User, db: AsyncSession):
+    result = await db.execute(
+        select(PipelineRun)
+        .options(selectinload(PipelineRun.project))
+        .join(Project)
+        .where(PipelineRun.id == run_id, Project.user_id == user.id)
+    )
+    run = result.scalar_one_or_none()
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+    return run
+
+
+@router.get("/pipelines/{run_id}/test-server/status")
+async def test_server_status(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    run = await _get_run_and_project(run_id, current_user, db)
+    project = run.project
+    key = str(run_id)
+    proc = _test_servers.get(key)
+
+    running = False
+    if proc is not None:
+        running = proc.returncode is None  # None means still alive
+
+    if not project.server_port or not project.server_start_command:
+        return {"running": running, "url": None, "configured": False}
+
+    from app.agents.orchestrator import _get_run_port
+    port = _get_run_port(str(run.id), project.server_port)
+    return {"running": running, "url": f"http://localhost:{port}", "configured": True}
+
+
+@router.post("/pipelines/{run_id}/test-server/start")
+async def start_test_server(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    run = await _get_run_and_project(run_id, current_user, db)
+    project = run.project
+
+    if not project.server_start_command or not project.server_port:
+        raise HTTPException(status_code=400, detail="No server_start_command or server_port configured on project")
+
+    from app.agents.orchestrator import _get_run_port, _kill_port, _server_cmd_with_port, _wait_for_port
+
+    key = str(run_id)
+    # Stop existing server for this run if any
+    existing = _test_servers.pop(key, None)
+    if existing and existing.returncode is None:
+        try:
+            existing.terminate()
+        except Exception:
+            pass
+
+    port = _get_run_port(str(run.id), project.server_port)
+    await _kill_port(port)
+
+    # Determine working directory: worktree if it exists, else project dir
+    from app.agents.orchestrator import resolve_test_cwd
+    cwd = resolve_test_cwd(run, project)
+    if not cwd or cwd == "/tmp":
+        raise HTTPException(status_code=400, detail="No project directory configured")
+
+    srv_cmd = _server_cmd_with_port(project.server_start_command, port)
+    if "manage.py runserver" in srv_cmd and "--noreload" not in srv_cmd:
+        srv_cmd += " --noreload"
+
+    log_path = f"/tmp/autodev-manual-{str(run_id)[:8]}.log"
+    srv_log = open(log_path, "w")
+    proc = await asyncio.create_subprocess_shell(
+        srv_cmd, cwd=cwd,
+        stdout=srv_log, stderr=srv_log,
+    )
+    _test_servers[key] = proc
+    srv_log.close()
+
+    # Return immediately — frontend polls /status to detect when port is ready
+    url = f"http://localhost:{port}"
+    return {"running": None, "url": url, "starting": True}
+
+
+@router.post("/pipelines/{run_id}/test-server/stop")
+async def stop_test_server(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    run = await _get_run_and_project(run_id, current_user, db)
+    project = run.project
+    key = str(run_id)
+
+    proc = _test_servers.pop(key, None)
+    if proc and proc.returncode is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+    # Also kill by port for safety
+    if project.server_port:
+        from app.agents.orchestrator import _get_run_port, _kill_port
+        port = _get_run_port(str(run.id), project.server_port)
+        await _kill_port(port)
+
+    return {"running": False}

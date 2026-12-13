@@ -1,6 +1,6 @@
 import uuid
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
@@ -13,6 +13,7 @@ class AgentResult:
     output: str = ""
     error: Optional[str] = None
     exit_code: int = 0
+    session_id: Optional[str] = None  # claude CLI session ID for resumption
 
 
 class BaseAgent(ABC):
@@ -32,7 +33,15 @@ class BaseAgent(ABC):
     def publish_stage(self, stage: str):
         publish_stage(self.run_id, stage)
 
-    async def _record_agent_run(self, db, status: str, output: str = "", error: str = None, exit_code: int = 0):
+    async def _record_agent_run(
+        self,
+        db,
+        status: str,
+        output: str = "",
+        error: str = None,
+        exit_code: int = 0,
+        session_id: Optional[str] = None,
+    ):
         """Store agent run record in DB."""
         from app.models.agent_run import AgentRun
         from sqlalchemy import select
@@ -51,6 +60,8 @@ class BaseAgent(ABC):
             agent_run.error = error
             agent_run.exit_code = exit_code
             agent_run.completed_at = datetime.utcnow()
+            if session_id:
+                agent_run.claude_session_id = session_id
             await db.commit()
 
     async def _create_agent_run(self, db):

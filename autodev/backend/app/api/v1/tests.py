@@ -1,8 +1,11 @@
 import asyncio
 import json
+import os
+import signal
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 from typing import List
 from uuid import UUID
 from datetime import datetime
@@ -210,14 +213,30 @@ async def retry_playwright_scenarios(
 
     test_id = test.id
 
-    # ── Start project server ───────────────────────────────────────────────────
-    server_proc = await asyncio.create_subprocess_shell(
-        project.server_start_command,
-        cwd=project.backend_dir or project.frontend_dir or "/tmp",
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
+    # ── Start project server on the pipeline's dynamic port ───────────────────
+    from app.agents.orchestrator import (
+        _get_run_port, _kill_port, _server_cmd_with_port, _wait_for_port, resolve_test_cwd,
     )
-    await asyncio.sleep(5)
+    run_port = _get_run_port(str(run_id), project.server_port)
+    await _kill_port(run_port)
+
+    # Same directory the original test run used: this run's worktree (or the project dirs)
+    test_cwd = resolve_test_cwd(run, project)
+    srv_cmd = _server_cmd_with_port(project.server_start_command, run_port)
+    if "manage.py runserver" in srv_cmd and "--noreload" not in srv_cmd:
+        srv_cmd += " --noreload"
+
+    log_path = f"/tmp/autodev-retry-{str(run_id)[:8]}.log"
+    srv_log = open(log_path, "w")
+    server_proc = await asyncio.create_subprocess_shell(
+        srv_cmd,
+        cwd=test_cwd,
+        stdout=srv_log,
+        stderr=srv_log,
+    )
+    srv_log.close()
+    await _wait_for_port(run_port, timeout=40)
+    await asyncio.sleep(3)  # extra wait for app to fully initialize after port opens
 
     browser_output = None
     try:
@@ -230,8 +249,8 @@ async def retry_playwright_scenarios(
 
         b_result = await asyncio.wait_for(
             b_agent.run(
-                project_dir=project.backend_dir or project.frontend_dir or "/tmp",
-                port=project.server_port,
+                project_dir=test_cwd,
+                port=run_port,
                 task_title=run.zoho_task_title or "",
                 task_description=run.zoho_task_description or "",
                 scenarios=retry_scenarios,
@@ -257,6 +276,7 @@ async def retry_playwright_scenarios(
             server_proc.terminate()
         except ProcessLookupError:
             pass
+        await _kill_port(run_port)
 
     # Merge updated retry statuses back into the full scenario list
     updated_map = {s["id"]: s for s in retry_scenarios}
@@ -281,6 +301,91 @@ async def retry_playwright_scenarios(
             await fresh_db.commit()
 
     return {"scenarios": json.dumps(merged), "browser_test_status": new_browser_status}
+
+
+def _kill_tree(pid: int):
+    """Recursively SIGKILL a process and all its descendants."""
+    import subprocess as _sp
+    try:
+        # Find direct children
+        result = _sp.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+        for child in result.stdout.strip().splitlines():
+            child = child.strip()
+            if child.isdigit():
+                _kill_tree(int(child))
+    except Exception:
+        pass
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+@router.post("/pipelines/{run_id}/tests/stop-playwright")
+async def stop_playwright(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Stop all Playwright test activity for this pipeline:
+    1. Write cancel-flag file  → stream callback in rq worker detects and kills claude
+    2. Kill PID tree directly  → backup in case callback hasn't fired yet
+    3. Kill project server     → free the port
+    """
+    short = str(run_id)[:8]
+
+    # ── 1. Write cancel flag (polled every log line by BrowserTestAgent) ────────
+    cancel_file = f"/tmp/autodev-playwright-cancel-{short}"
+    try:
+        with open(cancel_file, "w") as f:
+            f.write("1")
+    except Exception:
+        pass
+
+    # ── 2. Kill PID tree if PID file exists ──────────────────────────────────
+    pid_file = f"/tmp/autodev-playwright-pid-{short}"
+    killed_pid = None
+    try:
+        with open(pid_file) as f:
+            killed_pid = int(f.read().strip())
+        _kill_tree(killed_pid)
+        try:
+            os.unlink(pid_file)
+        except Exception:
+            pass
+    except FileNotFoundError:
+        pass  # Tests not started yet or already done — cancel flag will catch it
+    except Exception:
+        pass
+
+    # ── 3. Kill project test server ──────────────────────────────────────────
+    # Load run + project to compute the dynamic port
+    result = await db.execute(
+        select(PipelineRun)
+        .options(selectinload(PipelineRun.project))
+        .join(Project)
+        .where(PipelineRun.id == run_id, Project.user_id == current_user.id)
+    )
+    run = result.scalar_one_or_none()
+    if run and run.project and run.project.server_port:
+        from app.agents.orchestrator import _get_run_port, _kill_port
+        port = _get_run_port(str(run_id), run.project.server_port)
+        await _kill_port(port)
+        # Also kill server PID saved by orchestrator keep-alive
+        srv_pid_file = f"/tmp/autodev-testpid-{short}"
+        try:
+            with open(srv_pid_file) as f:
+                srv_pid = int(f.read().strip())
+            try:
+                os.kill(srv_pid, signal.SIGKILL)
+            except Exception:
+                pass
+            os.unlink(srv_pid_file)
+        except Exception:
+            pass
+
+    return {"stopped": True, "pid": killed_pid}
 
 
 async def _post_zoho_test_report(run: PipelineRun, scenarios: list, passed: int, failed: int, pending: int, db: AsyncSession):

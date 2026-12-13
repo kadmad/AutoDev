@@ -6,6 +6,7 @@ import Projects from './pages/Projects'
 import ProjectForm from './pages/ProjectForm'
 import PipelineDetail from './pages/PipelineDetail'
 import Settings from './pages/Settings'
+import ClaudeSetup from './pages/ClaudeSetup'
 import ZohoCallback from './pages/ZohoCallback'
 import GitHubCallback from './pages/GitHubCallback'
 import Layout from './components/Layout'
@@ -35,6 +36,7 @@ export default function App() {
                 <Route path="/projects" element={<Projects />} />
                 <Route path="/projects/new" element={<ProjectForm />} />
                 <Route path="/projects/:id/edit" element={<ProjectForm />} />
+                <Route path="/projects/:id/claude-setup" element={<ClaudeSetup />} />
                 <Route path="/pipelines/:runId" element={<PipelineDetail />} />
                 <Route path="/settings" element={<Settings />} />
                 <Route path="/setup" element={<Navigate to="/" replace />} />

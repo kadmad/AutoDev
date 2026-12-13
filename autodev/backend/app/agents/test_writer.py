@@ -120,7 +120,7 @@ to verify the tests compile and run. Fix any issues you find."""
             self.publish_log(line)
             output_lines.append(line)
 
-        full_output, exit_code = await run_claude(
+        full_output, exit_code, _sid = await run_claude(
             cwd=tests_dir,
             prompt=prompt,
             stream_callback=on_line,

@@ -57,8 +57,8 @@ export default function Settings() {
         </div>
 
         <p className="text-sm text-gray-500">
-          Portal name and Project ID are configured per project.{' '}
-          Go to <strong>Projects → Edit Project → Zoho Project</strong> to set them.
+          Link a Zoho project by pasting its URL on each AutoDev project.{' '}
+          Go to <strong>Projects → Edit Project → Zoho Project</strong>.
         </p>
 
         <div>
