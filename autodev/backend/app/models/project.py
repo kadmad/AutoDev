@@ -28,6 +28,9 @@ class Project(Base):
     gitlab_token: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)  # encrypted at rest
     base_branch: Mapped[str] = mapped_column(String(100), default="develop")
     pr_checklist: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Free-text context for test planning + Playwright runs (test accounts/shops, navigation, no-go areas).
+    # Sent to Claude on every run — never put real passwords here (use the saved browser login).
+    test_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
     git_provider: Mapped[str | None] = mapped_column(String(20), nullable=True)  # "github", "gitlab", or None
     repo_full_name: Mapped[str | None] = mapped_column(String(255), nullable=True)  # "owner/repo" for monolithic/shared repo
     # Per-service git settings (split-repo projects where frontend + backend live in separate repos)

@@ -7,6 +7,7 @@ from typing import List, Optional
 from pydantic import BaseModel
 import asyncio
 import os
+from datetime import datetime
 
 from app.database import get_db
 from app.dependencies import get_current_user
@@ -134,13 +135,16 @@ async def _owned_project(db: AsyncSession, user: User, project_id: UUID) -> Proj
 
 
 async def _import_task(db: AsyncSession, project: Project, user: User, task: dict) -> Optional[PipelineRun]:
-    """Create an 'imported' run for a normalised Zoho task unless this project already has one."""
+    """Create an 'imported' run for a normalised Zoho task unless this project already has one
+    (an existing run just gets its Zoho status/priority refreshed)."""
+    from app.services.zoho_sync import apply_task_fields
     existing = (await db.execute(
-        select(PipelineRun.id).where(
+        select(PipelineRun).where(
             PipelineRun.project_id == project.id, PipelineRun.zoho_task_id == task["task_id"]
         ).limit(1)
     )).scalar_one_or_none()
     if existing:
+        apply_task_fields(existing, task.get("status"), task.get("priority"))
         return None
     run = PipelineRun(
         project_id=project.id,
@@ -152,6 +156,9 @@ async def _import_task(db: AsyncSession, project: Project, user: User, task: dic
         status="imported",
         current_stage="imported",
         human_intervention=project.human_intervention,
+        zoho_status=(task.get("status") or None),
+        zoho_priority=(task.get("priority") or None),
+        zoho_synced_at=datetime.utcnow(),
     )
     db.add(run)
     return run
@@ -574,6 +581,10 @@ async def get_pipeline(
             run_port = _get_run_port(str(run.id), run.project.server_port)
             resp.server_port = run_port
             resp.test_server_url = f"http://localhost:{run_port}"
+        elif run.project.server_port:
+            # User-run server (no start command): exactly the configured port
+            resp.server_port = run.project.server_port
+            resp.test_server_url = f"http://localhost:{run.project.server_port}"
     return resp
 
 
@@ -684,6 +695,13 @@ async def resume_pipeline(
         agent_run = await db.scalar(select(AgentRun).where(AgentRun.pipeline_run_id == run.id).limit(1))
         if not agent_run:
             raise HTTPException(status_code=400, detail="No agent runs exist — cannot resume from testing")
+        if (not run.worktree_path or not os.path.isdir(run.worktree_path)) and run.workspace_repos:
+            # In-place workspace runs keep their code in the live checkouts; only the staging dir of
+            # repo symlinks was removed (e.g. by cancel), so rebuild it.
+            from app.services.workspace import restore_inplace_staging
+            staging = restore_inplace_staging(str(run.id), run.workspace_repos)
+            if staging:
+                run.worktree_path = staging
         if not run.worktree_path or not os.path.isdir(run.worktree_path):
             raise HTTPException(
                 status_code=400,
@@ -897,6 +915,13 @@ async def test_server_status(
             return {"running": running, "url": None, "configured": False}
         return {"running": running, "url": f"http://localhost:{port}", "configured": True}
 
+    if project.server_port and not (project.server_start_command or "").strip():
+        # User-run server: report whether something is listening on the configured port
+        from app.agents.orchestrator import _wait_for_port
+        port = int(project.server_port)
+        up = await _wait_for_port(port, timeout=1)
+        return {"running": up, "url": f"http://localhost:{port}", "configured": True, "external": True}
+
     if not project.server_port or not project.server_start_command:
         return {"running": running, "url": None, "configured": False}
 
@@ -993,3 +1018,108 @@ async def stop_test_server(
     await _stop_test_servers(str(run.id), project)
 
     return {"running": False}
+
+
+# ─── Browser test options: visible/headless toggle + saved login session ─────
+
+def _browser_test_url(run: PipelineRun, project: Project) -> Optional[str]:
+    """URL the Playwright tests open for this run (same rules as the testing stage)."""
+    from app.agents.orchestrator import (
+        _get_run_port, _uses_workspace_services, _primary_test_port, _uses_external_server,
+    )
+    if _uses_workspace_services(project):
+        port = _primary_test_port(project)
+    elif _uses_external_server(project):
+        port = project.server_port
+    elif project.server_port:
+        port = _get_run_port(str(run.id), project.server_port)
+    else:
+        port = None
+    return f"http://localhost:{port}" if port else None
+
+
+def _browser_settings(run: PipelineRun) -> dict:
+    from app.services.browser_session import session_info
+    return {
+        "headless": bool(run.browser_headless),
+        "login_url": _browser_test_url(run, run.project),
+        "session": session_info(str(run.project_id)),
+    }
+
+
+@router.get("/pipelines/{run_id}/browser-settings")
+async def get_browser_settings(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    run = await _get_run_and_project(run_id, current_user, db)
+    return _browser_settings(run)
+
+
+class BrowserSettingsUpdate(BaseModel):
+    headless: bool
+
+
+@router.patch("/pipelines/{run_id}/browser-settings")
+async def update_browser_settings(
+    run_id: UUID,
+    data: BrowserSettingsUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Per-run toggle; applies to the next Playwright session (testing stage or Retry)."""
+    run = await _get_run_and_project(run_id, current_user, db)
+    run.browser_headless = data.headless
+    await db.commit()
+    return _browser_settings(run)
+
+
+@router.post("/pipelines/{run_id}/browser-session/capture")
+async def capture_browser_session(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Open a visible Chrome at the app's URL. Log in, then close the window to save the session
+    (stored per project, reused by every later browser test of that project)."""
+    from app.services.browser_session import start_capture
+    run = await _get_run_and_project(run_id, current_user, db)
+    url = _browser_test_url(run, run.project)
+    if not url:
+        raise HTTPException(status_code=400, detail="Set the project's Server Port first — the login window opens your app there")
+    try:
+        await start_capture(str(run.project_id), url)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return _browser_settings(run)
+
+
+@router.delete("/pipelines/{run_id}/browser-session")
+async def clear_browser_session(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.browser_session import clear_session
+    run = await _get_run_and_project(run_id, current_user, db)
+    clear_session(str(run.project_id))
+    return _browser_settings(run)
+
+
+
+@router.post("/pipelines/{run_id}/zoho-sync")
+async def sync_run_from_zoho(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Re-read this run's Zoho task (status + priority) now."""
+    from app.services.zoho_sync import sync_runs_for_task, zoho_fields
+    run = await _get_run_and_project(run_id, current_user, db)
+    if not run.zoho_task_id:
+        raise HTTPException(status_code=400, detail="This run is not linked to a Zoho task")
+    updated, warnings = await sync_runs_for_task(db, run.zoho_task_id, only_run_id=run.id)
+    if warnings and not any(r.zoho_status for r in updated):
+        raise HTTPException(status_code=502, detail="; ".join(warnings))
+    return {**zoho_fields(run), "warnings": warnings}

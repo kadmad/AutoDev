@@ -17,6 +17,7 @@ class PlannerAgent(BaseAgent):
         previous_feedback: str = "",
         resume_session_id: Optional[str] = None,
         workspace_repos: Optional[list[dict]] = None,
+        test_instructions: str = "",
         db=None,
     ) -> AgentResult:
         if db:
@@ -30,6 +31,15 @@ class PlannerAgent(BaseAgent):
         feedback_section = ""
         if previous_feedback:
             feedback_section = f"\n\nPREVIOUS FEEDBACK TO INCORPORATE:\n{previous_feedback}"
+
+        test_context_section = ""
+        if (test_instructions or "").strip():
+            test_context_section = (
+                "\n\nPROJECT TEST INSTRUCTIONS (written by the team — use the accounts, test data and navigation "
+                "described here when writing test scenarios; name concrete pages/records instead of generic ones, "
+                "and put anything the instructions say a browser cannot verify under Manual Test Scenarios):\n"
+                + test_instructions.strip()
+            )
 
         workspace_section = ""
         add_dirs = None
@@ -60,7 +70,7 @@ TASK DESCRIPTION: {task_description}
 TECH STACK:
 - Frontend: {frontend_tech}
 - Backend: {backend_tech}
-{workspace_section}{feedback_section}
+{workspace_section}{test_context_section}{feedback_section}
 
 Analyze the codebase and generate a detailed implementation plan including:
 

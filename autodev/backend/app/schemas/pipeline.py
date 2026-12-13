@@ -93,12 +93,16 @@ class PipelineRunResponse(BaseModel):
     zoho_task_number: Optional[str]
     zoho_task_title: Optional[str]
     zoho_task_description: Optional[str]
+    zoho_status: Optional[str] = None
+    zoho_priority: Optional[str] = None
+    zoho_synced_at: Optional[datetime] = None
     status: str
     current_stage: Optional[str]
     feature_branch: Optional[str]
     error_message: Optional[str]
     archived: bool = False
     human_intervention: bool = True
+    browser_headless: bool = False
     server_port: Optional[int] = None         # from project — used to build localhost links in manual tests
     test_server_url: Optional[str] = None     # active server URL during testing/test_review stage
     create_feature_branch: Optional[bool] = None  # from project — gates Create PRs on local_ready
@@ -119,6 +123,9 @@ class PipelineRunSummary(BaseModel):
     zoho_task_number: Optional[str]
     zoho_task_title: Optional[str]
     zoho_task_description: Optional[str]
+    zoho_status: Optional[str] = None
+    zoho_priority: Optional[str] = None
+    zoho_synced_at: Optional[datetime] = None
     status: str
     current_stage: Optional[str]
     feature_branch: Optional[str]
@@ -152,6 +159,10 @@ class TestScenario(BaseModel):
     expected: Optional[str] = None
     status: str  # "pending" | "passed" | "failed"
     type: Optional[str] = "manual"  # "playwright" | "manual"
+    result: Optional[str] = None  # what the browser test observed — the failure reason when failed
+
+    # Keep type-specific fields (API scenarios: method, url, body, …) when the UI saves scenarios back
+    model_config = {"extra": "allow"}
 
 
 class TestScenariosUpdateRequest(BaseModel):

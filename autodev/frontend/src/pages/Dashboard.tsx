@@ -1,16 +1,52 @@
 import { useState, useEffect, useRef } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import {
-  Plus, RefreshCw, ClipboardCheck, GitMerge, FlaskConical,
+  Plus, RefreshCw, ClipboardCheck, GitMerge, FlaskConical, HardDrive, Eye,
   Bell, Square, RotateCcw, Play, Download, ExternalLink, X, ChevronLeft, ChevronRight, Search, Trash2, Archive, ArchiveRestore,
 } from 'lucide-react'
 import { pipelineApi, projectApi, PipelineRun, Project, makeWsUrl } from '../services/api'
 import { fmtDateTime } from '../utils/time'
 import StatusBadge from '../components/StatusBadge'
 import TaskNumberBadge from '../components/TaskNumberBadge'
+import ZohoTaskBadges from '../components/ZohoTaskBadges'
 
 // Gate stages that need human attention
-const ATTENTION_STAGES = ['plan_review', 'testing', 'pr_open'] as const
+const ATTENTION_STAGES = ['plan_review', 'testing', 'local_ready', 'pr_open'] as const
+
+// Every state a run can be in, in pipeline order — drives the status filter dropdown
+const ALL_STATES: { key: string; label: string }[] = [
+  { key: 'imported', label: 'Imported' },
+  { key: 'task_received', label: 'Task received' },
+  { key: 'planning', label: 'Planning' },
+  { key: 'plan_review', label: 'Plan review' },
+  { key: 'developing', label: 'Developing' },
+  { key: 'testing', label: 'Testing' },
+  { key: 'creating_mr', label: 'Creating PR' },
+  { key: 'local_ready', label: 'Local ready' },
+  { key: 'pr_open', label: 'PR open' },
+  { key: 'completed', label: 'Completed' },
+  { key: 'failed', label: 'Failed' },
+  { key: 'closed', label: 'Closed' },
+]
+
+// Dismissed "Needs Your Attention" cards, remembered in this browser per run *and* stage, so a run
+// that reaches a new stage needing you shows up again.
+const DISMISSED_KEY = 'autodev_dismissed_attention'
+const attentionKey = (r: { id: string; status: string }) => `${r.id}:${r.status}`
+function loadDismissed(): Set<string> {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(DISMISSED_KEY) || '[]'))
+  } catch {
+    return new Set()
+  }
+}
+function saveDismissed(s: Set<string>) {
+  try {
+    localStorage.setItem(DISMISSED_KEY, JSON.stringify([...s]))
+  } catch {
+    // storage unavailable (private mode) — dismissal just won't persist
+  }
+}
 // Active processing stages
 const ACTIVE_STAGES = ['task_received', 'planning', 'developing', 'creating_mr']
 
@@ -99,6 +135,16 @@ const ATTENTION_META: Record<string, {
     iconCls: 'text-purple-500',
     btnCls: 'bg-purple-600 hover:bg-purple-700',
   },
+  local_ready: {
+    label: 'Changes ready in your local checkout — review & commit',
+    action: 'Review Changes',
+    icon: HardDrive,
+    color: 'teal',
+    border: 'border-teal-200',
+    bg: 'bg-teal-50',
+    iconCls: 'text-teal-600',
+    btnCls: 'bg-teal-600 hover:bg-teal-700',
+  },
   pr_open: {
     label: 'PR open — review and merge',
     action: 'View PR',
@@ -113,6 +159,7 @@ const ATTENTION_META: Record<string, {
 
 // Human-readable label for filter chip in table header
 const FILTER_LABEL: Record<string, string> = {
+  ...Object.fromEntries(ALL_STATES.map((s) => [s.key, s.label])),
   __active__: 'Active',
   completed: 'Completed',
   failed: 'Failed',
@@ -155,6 +202,7 @@ export default function Dashboard() {
     onConfirm: () => Promise<void>
   } | null>(null)
   const [filterKey, setFilterKey] = useState<string | null>(null)
+  const [dismissed, setDismissed] = useState<Set<string>>(loadDismissed)
   const [searchQuery, setSearchQuery] = useState('')
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(25)
@@ -198,7 +246,14 @@ export default function Dashboard() {
               // Known pipeline — update status in-place, no spinner
               return prev.map((r) =>
                 r.id === msg.run_id
-                  ? { ...r, status: msg.status, current_stage: msg.stage }
+                  ? {
+                      ...r,
+                      status: msg.status,
+                      current_stage: msg.stage,
+                      ...('zoho_status' in msg ? { zoho_status: msg.zoho_status } : {}),
+                      ...('zoho_priority' in msg ? { zoho_priority: msg.zoho_priority } : {}),
+                      ...('zoho_synced_at' in msg ? { zoho_synced_at: msg.zoho_synced_at } : {}),
+                    }
                   : r
               )
             }
@@ -226,17 +281,40 @@ export default function Dashboard() {
   useEffect(() => { setPage(0); setSelectedIds(new Set()) }, [filterKey, searchQuery, pageSize, archiveMode])
 
   // ── Derived data ──────────────────────────────────────────────────
-  const needsAttention = runs.filter((r) =>
+  const attentionAll = runs.filter((r) =>
     (ATTENTION_STAGES as readonly string[]).includes(r.status)
   )
+  const needsAttention = attentionAll.filter((r) => !dismissed.has(attentionKey(r)))
+  const dismissedCount = attentionAll.length - needsAttention.length
+
+  const dismissAttention = (run: PipelineRun) => {
+    setDismissed((prev) => {
+      // prune keys for runs that are gone or have moved on, so storage doesn't grow forever
+      const live = new Set(attentionAll.map(attentionKey))
+      const next = new Set([...prev].filter((k) => live.has(k)))
+      next.add(attentionKey(run))
+      saveDismissed(next)
+      return next
+    })
+  }
+  const restoreDismissed = () => {
+    setDismissed(new Set())
+    saveDismissed(new Set())
+  }
+
+  const stateCounts = runs.reduce<Record<string, number>>((acc, r) => {
+    acc[r.status] = (acc[r.status] || 0) + 1
+    return acc
+  }, {})
 
   const TERMINAL = ['completed', 'failed']
-  const GATES = ['plan_review', 'testing', 'pr_open']
+  const GATES = ['plan_review', 'testing', 'local_ready', 'pr_open']
   const stats = {
     total: runs.length,
     active: runs.filter((r) => !TERMINAL.includes(r.status) && !GATES.includes(r.status)).length,
     completed: runs.filter((r) => r.status === 'completed').length,
     failed: runs.filter((r) => r.status === 'failed').length,
+    localReady: runs.filter((r) => r.status === 'local_ready').length,
   }
 
   const statusFiltered =
@@ -628,6 +706,15 @@ export default function Dashboard() {
       </div>
 
       {/* ── Needs Your Attention ── */}
+      {dismissedCount > 0 && needsAttention.length === 0 && !archiveMode && (
+        <div className="mb-4 flex items-center gap-2 text-xs text-gray-500">
+          <Bell className="h-3.5 w-3.5 text-gray-400" />
+          Nothing needs your attention.
+          <button onClick={restoreDismissed} className="inline-flex items-center gap-1 text-blue-600 hover:underline">
+            <Eye className="h-3 w-3" /> Show {dismissedCount} dismissed
+          </button>
+        </div>
+      )}
       {needsAttention.length > 0 && !archiveMode && (
         <div className="mb-6">
           <div className="flex items-center gap-2 mb-3">
@@ -638,6 +725,11 @@ export default function Dashboard() {
                 {needsAttention.length}
               </span>
             </h2>
+            {dismissedCount > 0 && (
+              <button onClick={restoreDismissed} className="ml-auto inline-flex items-center gap-1 text-xs text-blue-600 hover:underline">
+                <Eye className="h-3 w-3" /> Show {dismissedCount} dismissed
+              </button>
+            )}
           </div>
 
           {needsAttention.length <= 3 ? (
@@ -650,6 +742,7 @@ export default function Dashboard() {
                   project={projects.find((p) => p.id === run.project_id)}
                   isActive={filterKey === run.status}
                   onClick={() => applyFilter(run.status)}
+                  onDismiss={() => dismissAttention(run)}
                 />
               ))}
             </div>
@@ -675,6 +768,7 @@ export default function Dashboard() {
                       project={projects.find((p) => p.id === run.project_id)}
                       isActive={filterKey === run.status}
                       onClick={() => applyFilter(run.status)}
+                      onDismiss={() => dismissAttention(run)}
                     />
                   </div>
                 ))}
@@ -693,10 +787,11 @@ export default function Dashboard() {
 
       {/* Stats */}
       {!archiveMode && (
-        <div className="grid grid-cols-4 gap-4 mb-6">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 mb-6">
           {([
             { label: 'Total Runs', value: stats.total, cls: 'text-gray-600', key: null },
             { label: 'Active', value: stats.active, cls: 'text-blue-600', key: '__active__' },
+            { label: 'Local Ready', value: stats.localReady, cls: 'text-teal-600', key: 'local_ready' },
             { label: 'Completed', value: stats.completed, cls: 'text-green-600', key: 'completed' },
             { label: 'Failed', value: stats.failed, cls: 'text-red-600', key: 'failed' },
           ] as const).map(({ label, value, cls, key }) => {
@@ -898,6 +993,20 @@ export default function Dashboard() {
             )}
           </div>
           <div className="flex items-center gap-2">
+            <select
+              value={filterKey ?? ''}
+              onChange={(e) => setFilterKey(e.target.value || null)}
+              className="rounded-lg border bg-white px-2 py-1.5 text-xs text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-300"
+              title="Filter by status"
+            >
+              <option value="">All states ({runs.length})</option>
+              <option value="__active__">Active — not completed/failed</option>
+              {ALL_STATES.map((s) => (
+                <option key={s.key} value={s.key}>
+                  {s.label} ({stateCounts[s.key] || 0})
+                </option>
+              ))}
+            </select>
             <div className="relative">
               <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-gray-400 pointer-events-none" />
               <input
@@ -1062,6 +1171,11 @@ export default function Dashboard() {
                           {run.human_intervention !== false ? '👤' : '⚡'}
                         </button>
                       </div>
+                      {(run.zoho_status || run.zoho_priority) && (
+                        <div className="mt-1 flex items-center gap-1 flex-wrap">
+                          <ZohoTaskBadges priority={run.zoho_priority} status={run.zoho_status} syncedAt={run.zoho_synced_at} size="xs" />
+                        </div>
+                      )}
                       {/* Real-time mini stage progress — updates instantly via WS */}
                       <MiniStageTrack status={run.status} />
                     </td>
@@ -1284,12 +1398,13 @@ function ConfirmModal({
 
 // ── AttentionCard sub-component ──────────────────────────────────────
 function AttentionCard({
-  run, project, isActive, onClick,
+  run, project, isActive, onClick, onDismiss,
 }: {
   run: PipelineRun
   project: Project | undefined
   isActive: boolean
   onClick: () => void
+  onDismiss: () => void
 }) {
   const meta = ATTENTION_META[run.status]
   if (!meta) return null
@@ -1306,6 +1421,13 @@ function AttentionCard({
     >
       <div className="flex items-start gap-3">
         <Icon className={`mt-0.5 h-5 w-5 shrink-0 ${meta.iconCls}`} />
+        <button
+          onClick={(e) => { e.stopPropagation(); onDismiss() }}
+          title="Dismiss — I've seen this (comes back if the run reaches another stage that needs you)"
+          className="order-last -mr-1 -mt-1 rounded p-1 text-gray-400 hover:bg-white/70 hover:text-gray-700"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5 min-w-0">
             {run.zoho_task_number && (
@@ -1321,6 +1443,11 @@ function AttentionCard({
           <p className="text-xs text-gray-500 mt-0.5">
             {project?.name || 'Unknown project'} · {meta.label}
           </p>
+          {(run.zoho_status || run.zoho_priority) && (
+            <div className="mt-1 flex items-center gap-1 flex-wrap">
+              <ZohoTaskBadges priority={run.zoho_priority} status={run.zoho_status} syncedAt={run.zoho_synced_at} size="xs" />
+            </div>
+          )}
           {run.zoho_task_description && (
             <p className="text-xs text-gray-500 mt-1 line-clamp-2">
               {run.zoho_task_description}

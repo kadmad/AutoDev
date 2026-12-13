@@ -36,6 +36,7 @@ export default function ProjectForm() {
     zoho_project_name: '',
     server_start_command: '',
     server_port: '',
+    test_instructions: '',
     human_intervention: true,
     workspace_file: '',
     import_open_tasks: false,
@@ -106,6 +107,7 @@ export default function ProjectForm() {
           zoho_project_name: p.zoho_project_name || '',
           server_start_command: p.server_start_command || '',
           server_port: p.server_port ? String(p.server_port) : '',
+          test_instructions: p.test_instructions || '',
           human_intervention: p.human_intervention !== false,
           workspace_file: p.workspace_file || '',
           import_open_tasks: p.import_open_tasks === true,
@@ -233,6 +235,7 @@ export default function ProjectForm() {
         zoho_project_name: form.zoho_project_name || null,
         server_start_command: dirMode === 'workspace' ? null : (form.server_start_command || null),
         server_port: form.server_port ? parseInt(form.server_port, 10) : null,
+        test_instructions: form.test_instructions.trim() || null,
         workspace_services: dirMode === 'workspace'
           ? workspaceServices
               .filter((s) => s.command.trim())
@@ -1072,6 +1075,7 @@ export default function ProjectForm() {
                 />
                 <p className="mt-1 text-xs text-gray-400">
                   URL Playwright opens (usually your frontend). Defaults to the first service port if blank.
+                  With no services listed, AutoDev tests the app you already run on this port and never starts or stops it.
                 </p>
               </div>
             </>
@@ -1100,10 +1104,32 @@ export default function ProjectForm() {
                 />
                 <p className="mt-1 text-xs text-gray-400">
                   Port your server listens on. Playwright will wait for it before running tests.
+                  Leave Server Start Command empty to test the app you already run on exactly this port (AutoDev never starts or stops it).
                 </p>
               </div>
             </>
           )}
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1">Test instructions</label>
+            <textarea
+              className="w-full rounded-lg border px-3 py-2 text-sm font-mono"
+              rows={7}
+              value={form.test_instructions}
+              onChange={(e) => set('test_instructions', e.target.value)}
+              placeholder={[
+                'Test shop: my-test-shop.myshopify.com (local DB, safe to change)',
+                'Navigation: Shops → <shop> → Products; product sync is under Products → Sync',
+                'Login: use the saved browser login (🔑 on the pipeline page) — Google sign-in only',
+                'Never touch live shops or real Merchant Center accounts',
+                'Celery/cron/GCP-quota checks cannot be verified in the browser → manual scenarios',
+              ].join('\n')}
+            />
+            <p className="mt-1 text-xs text-gray-400">
+              Given to the planner (to write concrete test scenarios) and to every Playwright run: test accounts, test
+              data, where things are in the UI, what must not be touched. This text is sent to Claude on every run —
+              don't put passwords here; use the saved browser login on the pipeline page instead.
+            </p>
+          </div>
         </section>
 
         {/* PR Checklist */}

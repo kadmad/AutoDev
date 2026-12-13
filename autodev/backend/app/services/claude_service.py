@@ -149,6 +149,7 @@ async def run_claude(
     timeout: Optional[float] = None,
     disable_tools: bool = False,
     add_dirs: Optional[list[str]] = None,
+    tool_callback: Optional[Callable[[str, dict], None]] = None,
 ) -> tuple[str, int, Optional[str]]:
     """
     Run claude CLI as subprocess with stream-json output.
@@ -237,6 +238,14 @@ async def run_claude(
                     captured_session_id = sid
 
                 if etype == "assistant":
+                    if tool_callback:
+                        # Tool calls (e.g. Playwright browser actions) — for live progress only, not output
+                        for block in event.get("message", {}).get("content", []) or []:
+                            if isinstance(block, dict) and block.get("type") == "tool_use":
+                                try:
+                                    tool_callback(block.get("name", ""), block.get("input") or {})
+                                except Exception:  # noqa: BLE001 — progress must never break the run
+                                    pass
                     text = _extract_assistant_text(event)
                     if text:
                         for tline in text.splitlines():

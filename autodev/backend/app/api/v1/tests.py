@@ -213,7 +213,9 @@ async def retry_playwright_scenarios(
     project = proj_result.scalar_one_or_none()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    if not project.server_start_command or not project.server_port:
+    from app.agents.orchestrator import _uses_external_server
+    external = _uses_external_server(project)
+    if not external and (not project.server_start_command or not project.server_port):
         raise HTTPException(status_code=400, detail="No server_start_command / server_port configured on project")
 
     # Parse stored scenarios and filter to requested playwright ones
@@ -233,26 +235,35 @@ async def retry_playwright_scenarios(
     from app.agents.orchestrator import (
         _get_run_port, _kill_port, _server_cmd_with_port, _wait_for_port, resolve_test_cwd,
     )
-    run_port = _get_run_port(str(run_id), project.server_port)
-    await _kill_port(run_port)
-
     # Same directory the original test run used: this run's worktree (or the project dirs)
     test_cwd = resolve_test_cwd(run, project)
-    srv_cmd = _server_cmd_with_port(project.server_start_command, run_port)
-    if "manage.py runserver" in srv_cmd and "--noreload" not in srv_cmd:
-        srv_cmd += " --noreload"
+    server_proc = None
+    if external:
+        # User's own server: use the port as-is, never start or kill it
+        run_port = int(project.server_port)
+        if not await _wait_for_port(run_port, timeout=5):
+            raise HTTPException(
+                status_code=400,
+                detail=f"No server is listening on port {run_port}. Start your app there, then retry.",
+            )
+    else:
+        run_port = _get_run_port(str(run_id), project.server_port)
+        await _kill_port(run_port)
+        srv_cmd = _server_cmd_with_port(project.server_start_command, run_port)
+        if "manage.py runserver" in srv_cmd and "--noreload" not in srv_cmd:
+            srv_cmd += " --noreload"
 
-    log_path = f"/tmp/autodev-retry-{str(run_id)[:8]}.log"
-    srv_log = open(log_path, "w")
-    server_proc = await asyncio.create_subprocess_shell(
-        srv_cmd,
-        cwd=test_cwd,
-        stdout=srv_log,
-        stderr=srv_log,
-    )
-    srv_log.close()
-    await _wait_for_port(run_port, timeout=40)
-    await asyncio.sleep(3)  # extra wait for app to fully initialize after port opens
+        log_path = f"/tmp/autodev-retry-{str(run_id)[:8]}.log"
+        srv_log = open(log_path, "w")
+        server_proc = await asyncio.create_subprocess_shell(
+            srv_cmd,
+            cwd=test_cwd,
+            stdout=srv_log,
+            stderr=srv_log,
+        )
+        srv_log.close()
+        await _wait_for_port(run_port, timeout=40)
+        await asyncio.sleep(3)  # extra wait for app to fully initialize after port opens
 
     browser_output = None
     try:
@@ -277,7 +288,9 @@ async def retry_playwright_scenarios(
         browser_output = b_result.output
         per_scenario = _parse_per_scenario_results(browser_output or "", retry_scenarios)
         for s in retry_scenarios:
-            s["status"] = per_scenario.get(s["id"], "failed" if not b_result.success else "passed")
+            s["status"] = per_scenario.get(s["id"], "failed")  # not in the report = not verified
+        from app.agents.orchestrator import _attach_scenario_reasons
+        _attach_scenario_reasons(browser_output or "", retry_scenarios)
 
     except asyncio.TimeoutError:
         for s in retry_scenarios:
@@ -288,11 +301,12 @@ async def retry_playwright_scenarios(
             s["status"] = "failed"
         browser_output = f"Retry error: {exc}"
     finally:
-        try:
-            server_proc.terminate()
-        except ProcessLookupError:
-            pass
-        await _kill_port(run_port)
+        if server_proc is not None:
+            try:
+                server_proc.terminate()
+            except ProcessLookupError:
+                pass
+            await _kill_port(run_port)
 
     # Merge updated retry statuses back into the full scenario list
     updated_map = {s["id"]: s for s in retry_scenarios}
@@ -384,7 +398,8 @@ async def stop_playwright(
         .where(PipelineRun.id == run_id, Project.user_id == current_user.id)
     )
     run = result.scalar_one_or_none()
-    if run and run.project and run.project.server_port:
+    from app.agents.orchestrator import _uses_external_server
+    if run and run.project and run.project.server_port and not _uses_external_server(run.project):
         from app.agents.orchestrator import _get_run_port, _kill_port
         port = _get_run_port(str(run_id), run.project.server_port)
         await _kill_port(port)

@@ -91,6 +91,7 @@ export interface Project {
   gitlab_project_id?: string
   base_branch: string
   pr_checklist?: string[]
+  test_instructions?: string | null
   git_provider?: string | null
   repo_full_name?: string | null
   frontend_repo_full_name?: string | null
@@ -146,12 +147,16 @@ export interface PipelineRun {
   zoho_task_number?: string
   zoho_task_title?: string
   zoho_task_description?: string
+  zoho_status?: string | null
+  zoho_priority?: string | null
+  zoho_synced_at?: string | null
   status: string
   current_stage?: string
   feature_branch?: string
   error_message?: string
   archived?: boolean
   human_intervention?: boolean
+  browser_headless?: boolean
   server_port?: number | null
   test_server_url?: string | null
   create_feature_branch?: boolean | null
@@ -181,6 +186,7 @@ export interface TestScenario {
   expected?: string
   status: 'pending' | 'passed' | 'failed' | 'skipped'
   type?: 'playwright' | 'manual' | 'api'
+  result?: string | null  // what the browser test observed — the failure reason when failed
   // API test specific (type === 'api')
   method?: string
   url?: string
@@ -366,6 +372,13 @@ export const pipelineApi = {
   bulkDelete: (opts: { run_ids?: string[]; statuses?: string[] }) =>
     api.post<{ deleted: number }>('/pipelines/bulk-delete', opts),
   toggleHumanIntervention: (runId: string) => api.patch<{ human_intervention: boolean }>(`/pipelines/${runId}/human-intervention`),
+  syncZoho: (runId: string) =>
+    api.post<{ zoho_status: string | null; zoho_priority: string | null; zoho_synced_at: string | null; warnings: string[] }>(`/pipelines/${runId}/zoho-sync`),
+  getBrowserSettings: (runId: string) => api.get<BrowserSettings>(`/pipelines/${runId}/browser-settings`),
+  setBrowserHeadless: (runId: string, headless: boolean) =>
+    api.patch<BrowserSettings>(`/pipelines/${runId}/browser-settings`, { headless }),
+  captureBrowserSession: (runId: string) => api.post<BrowserSettings>(`/pipelines/${runId}/browser-session/capture`),
+  clearBrowserSession: (runId: string) => api.delete<BrowserSettings>(`/pipelines/${runId}/browser-session`),
   archivePipeline: (runId: string) => api.post(`/pipelines/${runId}/archive`),
   unarchivePipeline: (runId: string) => api.post(`/pipelines/${runId}/unarchive`),
   bulkArchive: (run_ids?: string[]) =>
@@ -410,3 +423,21 @@ export const claudeSetupApi = {
 }
 
 export default api
+
+export interface BrowserSettings {
+  headless: boolean
+  login_url: string | null
+  session: { saved: boolean; saved_at: string | null; capturing: boolean }
+}
+
+/** Live progress of one Playwright scenario, built from __SCENARIO_PROGRESS__ log markers. */
+export interface ScenarioProgress {
+  state: 'running' | 'passed' | 'failed'
+  step: number          // planned steps finished
+  total: number         // planned steps in the scenario
+  actions: number       // browser actions so far
+  stepActions: number   // browser actions since the last finished step
+  action: string        // latest browser action (or the failure reason once failed)
+  startedAt: number     // ms epoch
+  updatedAt: number
+}

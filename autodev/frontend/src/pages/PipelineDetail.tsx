@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { ArrowLeft, ExternalLink, Square, RefreshCw, ChevronDown, ChevronUp, X, GitMerge, ChevronRight, Zap } from 'lucide-react'
-import { pipelineApi, PipelineRun, Plan, TestResult as TR, MergeRequest, DiffFile } from '../services/api'
+import { pipelineApi, apiErrorMessage, PipelineRun, Plan, TestResult as TR, MergeRequest, DiffFile, ScenarioProgress } from '../services/api'
 import { fmtTime } from '../utils/time'
 import PipelineStages from '../components/PipelineStages'
 import StatusBadge from '../components/StatusBadge'
@@ -10,6 +10,8 @@ import LogStream from '../components/LogStream'
 import PlanReview from './PlanReview'
 import TestResults from './TestResults'
 import PlanContent from '../components/PlanContent'
+import BrowserTestControls from '../components/BrowserTestControls'
+import ZohoTaskBadges from '../components/ZohoTaskBadges'
 
 const STAGE_LABELS: Record<string, string> = {
   task_received: 'Task Received',
@@ -73,6 +75,9 @@ export default function PipelineDetail() {
   const [diffExpanded, setDiffExpanded] = useState(true)
   // Real-time per-scenario Playwright status overrides (from WebSocket stream)
   const [scenarioOverrides, setScenarioOverrides] = useState<Record<string, string>>({})
+  const [scenarioProgress, setScenarioProgress] = useState<Record<string, ScenarioProgress>>({})
+  const [syncingZoho, setSyncingZoho] = useState(false)
+  const [zohoSyncError, setZohoSyncError] = useState<string | null>(null)
   const [stoppingPlaywright, setStoppingPlaywright] = useState(false)
 
   const fetchRun = useCallback(async () => {
@@ -92,7 +97,42 @@ export default function PipelineDetail() {
   }, [runId])
 
   // Parse real-time scenario status updates from the WebSocket log stream
-  const handleLogMessage = useCallback((data: { type: string; line?: string }) => {
+  const handleLogMessage = useCallback((data: { type: string; line?: string; ts?: string }) => {
+    if (data.type === 'log' && data.line?.startsWith('__SCENARIO_PROGRESS__ ')) {
+      const rest = data.line.slice('__SCENARIO_PROGRESS__ '.length)
+      const sp = rest.indexOf(' ')
+      if (sp > 0) {
+        const id = rest.slice(0, sp)
+        try {
+          const ev = JSON.parse(rest.slice(sp + 1))
+          // Server timestamps keep elapsed time right when the log buffer is replayed after a refresh
+          const at = data.ts ? new Date(data.ts.endsWith('Z') ? data.ts : `${data.ts}Z`).getTime() : Date.now()
+          setScenarioProgress((prev) => {
+            const old = prev[id]
+            const restarted = !old || (ev.state === 'running' && ev.step === 0 && ev.actions === 0)
+            const stepChanged = !restarted && ev.step !== old.step
+            // browser actions since the last finished step — drives the partial fill within a step
+            const stepActions = restarted ? ev.actions : stepChanged ? 0 : old.stepActions + Math.max(0, ev.actions - old.actions)
+            return {
+              ...prev,
+              [id]: {
+                state: ev.state,
+                step: ev.step,
+                total: Math.max(1, ev.total),
+                actions: ev.actions,
+                stepActions,
+                action: ev.action || (restarted ? '' : old?.action ?? ''),
+                startedAt: restarted ? at : old!.startedAt,
+                updatedAt: at,
+              },
+            }
+          })
+        } catch {
+          // ignore malformed progress lines
+        }
+      }
+      return
+    }
     if (data.type === 'log' && data.line?.startsWith('__SCENARIO_STATUS__ ')) {
       const parts = data.line.split(' ')
       if (parts.length === 3) {
@@ -101,6 +141,20 @@ export default function PipelineDetail() {
       }
     }
   }, [])
+
+  const handleSyncZoho = async () => {
+    if (!runId) return
+    setSyncingZoho(true)
+    setZohoSyncError(null)
+    try {
+      const r = await pipelineApi.syncZoho(runId)
+      setRun((prev) => prev ? { ...prev, zoho_status: r.data.zoho_status, zoho_priority: r.data.zoho_priority, zoho_synced_at: r.data.zoho_synced_at } : prev)
+    } catch (e) {
+      setZohoSyncError(apiErrorMessage(e, 'Could not refresh from Zoho'))
+    } finally {
+      setSyncingZoho(false)
+    }
+  }
 
   const handleStopPlaywright = useCallback(async () => {
     if (!runId) return
@@ -277,11 +331,27 @@ export default function PipelineDetail() {
                   {run.human_intervention !== false ? '👤 Manual' : '⚡ Auto'}
                 </button>
               )}
+              {/* Playwright browser options: visible/headless (this run) + saved login (project) */}
+              {!isTerminal && <BrowserTestControls runId={runId} />}
               {run.zoho_task_number && (
                 <TaskNumberBadge number={run.zoho_task_number} />
               )}
               {run.zoho_task_id && (
                 <span className="text-xs text-gray-400">ID: {run.zoho_task_id}</span>
+              )}
+              {run.zoho_task_id && (
+                <>
+                  <ZohoTaskBadges priority={run.zoho_priority} status={run.zoho_status} syncedAt={run.zoho_synced_at} />
+                  <button
+                    onClick={handleSyncZoho}
+                    disabled={syncingZoho}
+                    title="Refresh status & priority from Zoho now"
+                    className="rounded-full p-1 text-gray-400 hover:bg-sky-50 hover:text-sky-700 disabled:opacity-40"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${syncingZoho ? 'animate-spin' : ''}`} />
+                  </button>
+                  {zohoSyncError && <span className="text-xs text-red-600">{zohoSyncError}</span>}
+                </>
               )}
               {run.feature_branch && (
                 <code className="text-xs bg-gray-100 px-1.5 py-0.5 rounded text-gray-600">
@@ -500,7 +570,8 @@ export default function PipelineDetail() {
                 appBaseUrl={run.server_port ? `http://localhost:${run.server_port}` : undefined}
                 testServerUrl={run.test_server_url ?? undefined}
                 pipelineStatus={run.status}
-                scenarioOverrides={scenarioOverrides} />
+                scenarioOverrides={scenarioOverrides}
+              scenarioProgress={scenarioProgress} />
             ) : TEST_STAGES.includes(selectedStage) && !testResult ? (
               <p className="text-sm text-gray-500">No test results available for this stage.</p>
             ) : MR_STAGES.includes(selectedStage) && mr ? (
@@ -666,6 +737,7 @@ export default function PipelineDetail() {
               testServerUrl={run.test_server_url ?? undefined}
               pipelineStatus={run.status}
               scenarioOverrides={scenarioOverrides}
+              scenarioProgress={scenarioProgress}
               onStopPlaywright={handleStopPlaywright}
               stoppingPlaywright={stoppingPlaywright} />
           ) : (

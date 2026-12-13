@@ -17,6 +17,10 @@ class PipelineRun(Base):
     zoho_task_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
     zoho_task_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     zoho_task_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Live mirror of the task in Zoho (import, AutoDev's own status moves, /zoho-task-updated webhook)
+    zoho_status: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    zoho_priority: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    zoho_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status: Mapped[str] = mapped_column(
         String(50),
         default="task_received",
@@ -27,6 +31,8 @@ class PipelineRun(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     archived: Mapped[bool] = mapped_column(default=False, nullable=False, server_default="false")
     human_intervention: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    # Playwright browser tests: False = visible browser window, True = headless (toggle per run)
+    browser_headless: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     worktree_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     worktree_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # Workspace (multi-repo) runs: one entry per repository worktree — see services/workspace.py

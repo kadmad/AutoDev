@@ -56,6 +56,10 @@ _SCHEMA_PATCHES = [
     "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS zoho_task_number VARCHAR(100);",
     "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;",
     "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS human_intervention BOOLEAN NOT NULL DEFAULT TRUE;",
+    "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS browser_headless BOOLEAN NOT NULL DEFAULT FALSE;",
+    "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS zoho_status VARCHAR(100);",
+    "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS zoho_priority VARCHAR(50);",
+    "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS zoho_synced_at TIMESTAMP;",
     "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS worktree_path TEXT;",
     "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS worktree_branch VARCHAR(255);",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS frontend_repo_full_name VARCHAR(255);",
@@ -70,6 +74,7 @@ _SCHEMA_PATCHES = [
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS zoho_import_statuses TEXT;",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS create_feature_branch BOOLEAN NOT NULL DEFAULT true;",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS auto_create_pr BOOLEAN NOT NULL DEFAULT false;",
+    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS test_instructions TEXT;",
     "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS workspace_repos JSON;",
     "ALTER TABLE merge_requests ADD COLUMN IF NOT EXISTS repo_name VARCHAR(255);",
 ]

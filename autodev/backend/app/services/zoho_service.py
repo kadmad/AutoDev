@@ -54,7 +54,7 @@ def _projects_api_base(config) -> str:
 def get_zoho_auth_url(state: str = "") -> str:
     """Return the Zoho OAuth authorization URL (with the CSRF `state` when given)."""
     query = {
-        "scope": "ZohoProjects.portals.READ,ZohoProjects.projects.READ,ZohoProjects.tasks.ALL",
+        "scope": "ZohoProjects.portals.READ,ZohoProjects.projects.READ,ZohoProjects.tasks.ALL,AaaServer.profile.READ",
         "client_id": settings.ZOHO_CLIENT_ID,
         "response_type": "code",
         "access_type": "offline",
@@ -150,13 +150,21 @@ async def fetch_zoho_userinfo(access_token: str, accounts_server: Optional[str] 
     Fetch the authenticated Zoho user's profile.
     Returns dict with at least 'Email' and 'ZUID' keys.
     """
+    base = accounts_base(override=accounts_server)
+    headers = {"Authorization": f"Zoho-oauthtoken {access_token}"}
     async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.get(
-            f"{accounts_base(override=accounts_server)}/oauth/v2/userinfo",
-            headers={"Authorization": f"Zoho-oauthtoken {access_token}"},
-        )
-        if resp.is_success:
-            return resp.json()
+        # /oauth/user/info needs the AaaServer.profile.READ scope; /oauth/v2/userinfo is the OIDC variant
+        for path in ("/oauth/user/info", "/oauth/v2/userinfo"):
+            try:
+                resp = await client.get(f"{base}{path}", headers=headers)
+            except httpx.HTTPError as exc:
+                print(f"[Zoho] userinfo {path} request failed: {exc}", flush=True)
+                continue
+            if resp.is_success:
+                data = resp.json()
+                if data.get("Email") or data.get("email") or data.get("ZUID") or data.get("sub"):
+                    return data
+            print(f"[Zoho] userinfo {path} returned HTTP {resp.status_code} — no email/ZUID", flush=True)
     return {}
 
 

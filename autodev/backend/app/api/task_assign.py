@@ -235,6 +235,9 @@ async def _handle_task_assign(
         )
         if confirmed:
             publish_log(str(run.id), f"[task-assign] Zoho status → {confirmed!r}")
+            if isinstance(confirmed, str):
+                from app.services.zoho_sync import record_zoho_status
+                await record_zoho_status(str(run.id), confirmed)
     except Exception as exc:  # noqa: BLE001
         publish_log(str(run.id), f"[task-assign] Could not set Zoho In Progress: {exc}")
 
@@ -303,3 +306,44 @@ async def task_assign_post(
         task_id, task_number, task_title,
         zoho_project_id, zoho_project_name,
     )
+
+
+
+@router.post("/zoho-task-updated")
+async def zoho_task_updated(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Zoho webhook for task changes (status, priority, …). Only `task_id` is required — AutoDev re-reads
+    the task from the Zoho API; `status` / `priority` sent along are used only if Zoho can't be reached.
+    Same auth as /task-assign: X-AutoDev-Token header or ?token= (or local-only when no secret is set)."""
+    require_inbound_auth(request)
+    params = request.query_params
+    body: dict = {}
+    content_type = request.headers.get("content-type", "")
+    try:
+        body = await request.json() if "application/json" in content_type else dict(await request.form())
+    except Exception:
+        body = {}
+
+    def _get(*keys: str) -> str:
+        for k in keys:
+            v = body.get(k) or params.get(k)
+            if v:
+                return str(v).strip()
+        return ""
+
+    task_id = _get("task_id", "taskId", "id")
+    if not task_id:
+        raise HTTPException(status_code=400, detail="task_id is required")
+    from app.services.zoho_sync import sync_runs_for_task
+    updated, warnings = await sync_runs_for_task(
+        db, task_id,
+        hint_status=_get("status", "task_status", "status_name") or None,
+        hint_priority=_get("priority", "task_priority") or None,
+    )
+    return {
+        "updated": len(updated),
+        "runs": [{"run_id": str(r.id), "zoho_status": r.zoho_status, "zoho_priority": r.zoho_priority} for r in updated],
+        "warnings": warnings,
+    }

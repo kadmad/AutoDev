@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import ReactMarkdown from 'react-markdown'
-import { TestResult, TestScenario, pipelineApi } from '../services/api'
+import { TestResult, TestScenario, ScenarioProgress, pipelineApi } from '../services/api'
 import { Plus, Pencil, Trash2, Check, X, SkipForward, ChevronDown, ChevronUp, Monitor, RefreshCw, Zap, Database, ExternalLink, Clipboard, Square } from 'lucide-react'
 
 interface Props {
@@ -12,6 +12,7 @@ interface Props {
   testServerUrl?: string   // active server URL kept alive by the pipeline during test_review
   pipelineStatus?: string  // current pipeline status — "testing" means Playwright is running
   scenarioOverrides?: Record<string, string>  // real-time status updates from WebSocket
+  scenarioProgress?: Record<string, ScenarioProgress>  // live per-scenario progress from WebSocket
   onStopPlaywright?: () => Promise<void>
   stoppingPlaywright?: boolean
 }
@@ -286,12 +287,69 @@ function APITestCard({ scenario, idx }: { scenario: TestScenario; idx: number })
   )
 }
 
+// ── Live progress bar ────────────────────────────────────────────────────────
+/** Fill fraction: finished planned steps, plus a partial fill within the current step that grows with
+ *  each browser action (never reaching the next step), capped below 100% until the scenario ends. */
+function progressFraction(p: ScenarioProgress): number {
+  if (p.state !== 'running') return 1
+  const done = p.step / p.total
+  const withinStep = (1 - Math.pow(0.75, p.stepActions)) * 0.9 / p.total
+  return Math.min(0.97, done + withinStep)
+}
+
+function fmtElapsed(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
+
+function ScenarioProgressBar({ progress, queued }: { progress?: ScenarioProgress; queued: boolean }) {
+  const running = progress?.state === 'running'
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    if (!running) return
+    const t = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [running])
+
+  if (!progress) {
+    if (!queued) return null
+    return (
+      <div className="space-y-1">
+        <div className="h-1.5 w-full rounded-full bg-gray-200" />
+        <p className="text-[11px] text-gray-400">Queued — waiting for earlier scenarios</p>
+      </div>
+    )
+  }
+  const pct = Math.round(progressFraction(progress) * 100)
+  const barCls = progress.state === 'passed' ? 'bg-green-500' : progress.state === 'failed' ? 'bg-red-500' : 'bg-blue-500'
+  const elapsed = fmtElapsed((running ? now : progress.updatedAt) - progress.startedAt)
+  return (
+    <div className="space-y-1">
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-gray-200">
+        <div
+          className={`h-full rounded-full transition-all duration-500 ${barCls} ${running ? 'animate-pulse' : ''}`}
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      <div className="flex items-center justify-between gap-2 text-[11px]">
+        <span className={`truncate ${running ? 'text-blue-700' : 'text-gray-500'}`} title={progress.action}>
+          {running
+            ? `Step ${Math.min(progress.step + 1, progress.total)}/${progress.total}${progress.action ? ` · ${progress.action}` : ''}`
+            : `${progress.total}/${progress.total} steps · ${progress.actions} browser actions`}
+        </span>
+        <span className="shrink-0 font-mono text-gray-400">{pct}% · {elapsed}</span>
+      </div>
+    </div>
+  )
+}
+
 // ── Playwright scenario card ──────────────────────────────────────────────────
 function PlaywrightCard({
   scenario,
   idx,
   readOnly,
   retrying,
+  progress,
   onEdit,
   onDelete,
   onRetry,
@@ -300,6 +358,7 @@ function PlaywrightCard({
   idx: number
   readOnly?: boolean
   retrying?: boolean
+  progress?: ScenarioProgress
   onEdit: (s: TestScenario) => void
   onDelete: (id: string) => void
   onRetry: (id: string) => void
@@ -379,7 +438,22 @@ function PlaywrightCard({
         </div>
       </div>
 
-      {(scenario.steps || scenario.expected) && (
+      {/* Live progress: shown while this scenario runs / is queued, and kept after it finishes */}
+      {(retrying || progress) && (() => {
+        // A retry that hasn't started yet must not show the previous attempt's finished bar
+        const live = retrying && progress?.state !== 'running' ? undefined : progress
+        return <ScenarioProgressBar progress={live} queued={!!retrying && !live} />
+      })()}
+
+      {/* Why it failed — from the report's Result line, or the live END marker reason */}
+      {!retrying && status === 'failed' && (scenario.result || (progress?.state === 'failed' && progress.action)) && (
+        <div className="rounded border border-red-200 bg-white px-2.5 py-2 text-xs">
+          <p className="font-semibold text-red-700 mb-0.5">Why it failed</p>
+          <p className="text-red-900 whitespace-pre-line">{scenario.result || progress?.action}</p>
+        </div>
+      )}
+
+      {(scenario.steps || scenario.expected || (scenario.result && status !== 'failed')) && (
         <button
           onClick={() => setExpanded((v) => !v)}
           className="flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600 self-start"
@@ -401,6 +475,12 @@ function PlaywrightCard({
             <div>
               <p className="font-semibold text-gray-500 mb-0.5">Expected</p>
               <p className="text-gray-700 whitespace-pre-line">{scenario.expected}</p>
+            </div>
+          )}
+          {scenario.result && status !== 'failed' && (
+            <div>
+              <p className="font-semibold text-gray-500 mb-0.5">Observed</p>
+              <p className="text-gray-700 whitespace-pre-line">{scenario.result}</p>
             </div>
           )}
         </div>
@@ -460,7 +540,7 @@ function EditModal({
 }
 
 // ── Main component ────────────────────────────────────────────────────────────
-export default function TestResults({ runId, result, onAction, readOnly, appBaseUrl, testServerUrl, pipelineStatus, scenarioOverrides, onStopPlaywright, stoppingPlaywright }: Props) {
+export default function TestResults({ runId, result, onAction, readOnly, appBaseUrl, testServerUrl, pipelineStatus, scenarioOverrides, scenarioProgress, onStopPlaywright, stoppingPlaywright }: Props) {
   const [scenarios, setScenarios] = useState<TestScenario[]>([])
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editDraft, setEditDraft] = useState<Partial<TestScenario>>({})
@@ -519,8 +599,11 @@ export default function TestResults({ runId, result, onAction, readOnly, appBase
   const apiScenarios = scenarios.filter((s) => s.type === 'api')
   const manualScenarios = scenarios.filter((s) => s.type !== 'playwright' && s.type !== 'api')
 
-  // True when the pipeline is actively running Playwright tests in the background
-  const isPlaywrightActivelyRunning = pipelineStatus === 'testing' && playwrightScenarios.length > 0
+  // True when the pipeline is actively running Playwright tests in the background.
+  // "testing" is also the human-review gate, so once the backend has recorded a browser test outcome
+  // (passed / failed / skipped — e.g. no server configured) the tests are no longer running.
+  const isPlaywrightActivelyRunning =
+    pipelineStatus === 'testing' && playwrightScenarios.length > 0 && !result.browser_test_status
 
   // Merge real-time overrides into playwright scenarios for display
   const playwrightDisplay = playwrightScenarios.map((s) => {
@@ -738,6 +821,25 @@ export default function TestResults({ runId, result, onAction, readOnly, appBase
             )}
           </div>
 
+          {/* Overall progress while tests run */}
+          {isPlaywrightRunning && playwrightDisplay.length > 0 && (() => {
+            const total = playwrightDisplay.length
+            const done = playwrightDisplay.filter((s) => s.status === 'passed' || s.status === 'failed').length
+            const runningFrac = playwrightDisplay.reduce((acc, s) => {
+              const p = scenarioProgress?.[s.id]
+              return acc + (p && p.state === 'running' && s.status !== 'passed' && s.status !== 'failed' ? progressFraction(p) : 0)
+            }, 0)
+            const pct = Math.round(((done + runningFrac) / total) * 100)
+            return (
+              <div className="mb-3 space-y-1">
+                <div className="h-2 w-full overflow-hidden rounded-full bg-gray-200">
+                  <div className="h-full rounded-full bg-blue-500 transition-all duration-500" style={{ width: `${pct}%` }} />
+                </div>
+                <p className="text-xs text-gray-500">{done} of {total} scenarios done · {pct}%</p>
+              </div>
+            )
+          })()}
+
           {/* Per-scenario cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
             {playwrightDisplay.map((s, idx) =>
@@ -757,6 +859,7 @@ export default function TestResults({ runId, result, onAction, readOnly, appBase
                   idx={idx}
                   readOnly={readOnly}
                   retrying={retryingIds.has(s.id) || (isPlaywrightActivelyRunning && s.status === 'pending')}
+                  progress={scenarioProgress?.[s.id]}
                   onEdit={startEdit}
                   onDelete={deleteScenario}
                   onRetry={retryScenario}

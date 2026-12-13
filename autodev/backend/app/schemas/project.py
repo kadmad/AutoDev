@@ -19,6 +19,7 @@ class ProjectCreate(BaseModel):
     gitlab_token: Optional[str] = None
     base_branch: str = "develop"
     pr_checklist: Optional[List[str]] = None
+    test_instructions: Optional[str] = None
     git_provider: Optional[str] = None
     repo_full_name: Optional[str] = None
     # Per-service fields for split-repo projects
@@ -54,6 +55,7 @@ class ProjectUpdate(BaseModel):
     gitlab_token: Optional[str] = None
     base_branch: Optional[str] = None
     pr_checklist: Optional[List[str]] = None
+    test_instructions: Optional[str] = None
     git_provider: Optional[str] = None
     repo_full_name: Optional[str] = None
     frontend_repo_full_name: Optional[str] = None
@@ -89,6 +91,7 @@ class ProjectResponse(BaseModel):
     gitlab_project_id: Optional[str]
     base_branch: str
     pr_checklist: Optional[List[str]]
+    test_instructions: Optional[str] = None
     git_provider: Optional[str]
     repo_full_name: Optional[str]
     frontend_repo_full_name: Optional[str] = None

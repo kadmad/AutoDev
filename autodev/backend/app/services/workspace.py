@@ -402,11 +402,15 @@ async def create_workspace_worktrees(
     return staging, entries, warnings
 
 
-async def workspace_inplace_entries(repos: list) -> tuple[str, list[dict], list[str]]:
+async def workspace_inplace_entries(run_id: str, repos: list) -> tuple[str, list[dict], list[str]]:
     """Build workspace entries that point at the live checkout (current branch) — no worktree.
 
     Used when create_feature_branch is off. Never pass these to remove_worktree cleanup.
-    Returns (staging_hint, entries, warnings). staging_hint is the first repo path (Claude cwd).
+    Returns (staging_dir, entries, warnings). staging_dir is a neutral Claude cwd under
+    WORKSPACES_DIR holding one symlink per repo (`<staging>/<repo-name>` -> live checkout), the same
+    layout as worktree mode. Running Claude from inside a real repo would load that repo's
+    `.claude/settings.json` hooks for the whole multi-repo session, and repo-relative hook paths
+    break as soon as the agent works in another repo (every tool call then gets rejected).
     """
     entries: list[dict] = []
     warnings: list[str] = []
@@ -434,8 +438,47 @@ async def workspace_inplace_entries(repos: list) -> tuple[str, list[dict], list[
             "head_before": head,
             "inplace": True,
         })
-    staging = entries[0]["worktree_path"] if entries else ""
+    if not entries:
+        return "", entries, warnings
+    staging = staging_dir_for(run_id)
+    if os.path.isdir(staging):
+        _remove_staging(staging)
+    os.makedirs(staging, exist_ok=True)
+    for e in entries:
+        link = os.path.join(staging, e["name"])
+        try:
+            os.symlink(e["repo_path"], link, target_is_directory=True)
+        except OSError as exc:
+            warnings.append(f"{e['name']}: could not link into staging dir ({exc})")
     return staging, entries, warnings
+
+
+def restore_inplace_staging(run_id: str, entries: list[dict] | None) -> Optional[str]:
+    """Recreate the symlink staging dir of an in-place workspace run. None if not an in-place run
+    or a live checkout is gone."""
+    if not entries or not all(e.get("inplace") for e in entries):
+        return None
+    if not all(os.path.isdir(e["repo_path"]) for e in entries):
+        return None
+    staging = staging_dir_for(run_id)
+    os.makedirs(staging, exist_ok=True)
+    for e in entries:
+        link = os.path.join(staging, e["name"])
+        if not os.path.lexists(link):
+            os.symlink(e["repo_path"], link, target_is_directory=True)
+    return staging
+
+
+def _remove_staging(staging: str):
+    """Delete a staging dir without ever following its repo symlinks into a live checkout."""
+    try:
+        for name in os.listdir(staging):
+            p = os.path.join(staging, name)
+            if os.path.islink(p):
+                os.unlink(p)
+    except OSError:
+        pass
+    shutil.rmtree(staging, ignore_errors=True)
 
 
 async def cleanup_workspace(entries: list[dict] | None, staging: Optional[str]):
@@ -450,7 +493,7 @@ async def cleanup_workspace(entries: list[dict] | None, staging: Optional[str]):
     # only ever delete inside the configured workspaces directory
     base = os.path.realpath(os.path.expanduser(settings.WORKSPACES_DIR))
     if staging and os.path.realpath(staging).startswith(base + os.sep):
-        shutil.rmtree(staging, ignore_errors=True)
+        _remove_staging(staging)
 
 
 async def has_changes(entry: dict) -> bool:

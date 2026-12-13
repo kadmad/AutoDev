@@ -233,6 +233,7 @@ async def _do_planning(db: AsyncSession, run: PipelineRun, project: Project):
         previous_feedback=feedback,
         resume_session_id=resume_sid,
         workspace_repos=workspace_repos,
+        test_instructions=project.test_instructions or "",
         db=db,
     )
 
@@ -636,7 +637,7 @@ async def _do_workspace_development(db: AsyncSession, run: PipelineRun, project:
         run.feature_branch = branch_name
     else:
         # In-place on each repo's current branch (no worktree / no new branch / no PR)
-        staging, entries, warnings = await wsvc.workspace_inplace_entries(chosen)
+        staging, entries, warnings = await wsvc.workspace_inplace_entries(run_id, chosen)
         for w in warnings:
             publish_log(run_id, f"[Orchestrator] Workspace warning: {w}")
         if not entries:
@@ -690,6 +691,16 @@ async def _do_workspace_development(db: AsyncSession, run: PipelineRun, project:
 
     changed = [e["name"] for e in entries if await wsvc.has_changes(e)]
     publish_log(run_id, "[Orchestrator] Repositories with changes: " + (", ".join(changed) or "none"))
+    if not changed:
+        # The agent exited 0 without editing anything (e.g. every tool call was blocked by a hook).
+        # Don't advance to testing with nothing to test — surface what the agent said instead.
+        tail = (result.output or "").strip()[-600:]
+        await _fail(
+            db, run,
+            "Development produced no changes in any repository."
+            + (f" Agent's last output: {tail}" if tail else ""),
+        )
+        return
 
     await _transition(db, run, "testing")
     await db.commit()
@@ -847,7 +858,8 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
                 browser_output = b_result.output
                 per_scenario = _parse_per_scenario_results(browser_output or "", playwright_scenarios)
                 for s in playwright_scenarios:
-                    s['status'] = per_scenario.get(s['id'], 'failed' if not b_result.success else 'passed')
+                    s['status'] = per_scenario.get(s['id'], 'failed')  # not in the report = not verified
+                _attach_scenario_reasons(browser_output or "", playwright_scenarios)
                 browser_status = "passed" if all(s['status'] == 'passed' for s in playwright_scenarios) else "failed"
             except Exception as e:
                 publish_log(run_id, f"[Orchestrator] Browser tests error: {e}\n{traceback.format_exc()}")
@@ -920,7 +932,8 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
             browser_output = b_result.output
             per_scenario = _parse_per_scenario_results(browser_output or "", playwright_scenarios)
             for s in playwright_scenarios:
-                s['status'] = per_scenario.get(s['id'], 'failed' if not b_result.success else 'passed')
+                s['status'] = per_scenario.get(s['id'], 'failed')  # not in the report = not verified
+            _attach_scenario_reasons(browser_output or "", playwright_scenarios)
             browser_status = "passed" if all(s['status'] == 'passed' for s in playwright_scenarios) else "failed"
         except Exception as e:
             publish_log(run_id, f"[Orchestrator] Browser tests error: {e}\n{traceback.format_exc()}")
@@ -946,6 +959,39 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
                 except ProcessLookupError:
                     pass
                 publish_log(run_id, "[Orchestrator] Project server stopped")
+    # ── External server path: user's own server already running on server_port ──
+    elif playwright_scenarios and _uses_external_server(project):
+        run_port = int(project.server_port)
+        if not await _wait_for_port(run_port, timeout=5):
+            publish_log(
+                run_id,
+                f"[Orchestrator] No server listening on port {run_port} — start your app there, then "
+                "use Retry on the Playwright scenarios (AutoDev does not start or stop it)",
+            )
+            browser_status = "skipped"
+        else:
+            publish_log(run_id, f"[Orchestrator] Using your running server on port {run_port} (not started/stopped by AutoDev)")
+            try:
+                from app.agents.browser_test_agent import BrowserTestAgent
+                b_result = await BrowserTestAgent(run_id=run_id).run(
+                    project_dir=test_cwd_base,
+                    port=run_port,
+                    task_title=run.zoho_task_title or "",
+                    task_description=run.zoho_task_description or "",
+                    scenarios=playwright_scenarios,
+                    db=None,
+                )
+                browser_output = b_result.output
+                per_scenario = _parse_per_scenario_results(browser_output or "", playwright_scenarios)
+                for s in playwright_scenarios:
+                    s['status'] = per_scenario.get(s['id'], 'failed')  # not in the report = not verified
+                _attach_scenario_reasons(browser_output or "", playwright_scenarios)
+                browser_status = "passed" if all(s['status'] == 'passed' for s in playwright_scenarios) else "failed"
+            except Exception as e:
+                publish_log(run_id, f"[Orchestrator] Browser tests error: {e}\n{traceback.format_exc()}")
+                browser_status = "error"
+                for s in playwright_scenarios:
+                    s['status'] = 'pending'
     elif playwright_scenarios:
         publish_log(run_id, "[Orchestrator] No server configured — playwright scenarios skipped")
         browser_status = "skipped"
@@ -959,6 +1005,14 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
             run_id, project, api_scenarios,
             run_port=_get_run_port(run_id, project.server_port),
             worktree_cwd=test_cwd_base if run.worktree_path else None,
+        )
+    elif not ws_mode and api_scenarios and _uses_external_server(project) and await _wait_for_port(int(project.server_port), timeout=5):
+        publish_log(run_id, f"[Orchestrator] Running {len(api_scenarios)} API test scenario(s) against your server on port {project.server_port}…")
+        api_scenarios = await _run_api_tests(
+            run_id, project, api_scenarios,
+            run_port=int(project.server_port),
+            worktree_cwd=test_cwd_base if run.worktree_path else None,
+            skip_server_start=True,
         )
     elif not ws_mode and api_scenarios:
         publish_log(run_id, "[Orchestrator] API test scenarios found but no server configured — marking as skipped")
@@ -1388,7 +1442,7 @@ async def _update_zoho(db: AsyncSession, run: PipelineRun, project: Project, sta
         project_override = None
 
     updater = ZohoUpdaterAgent(str(run.id))
-    await updater.run(
+    res = await updater.run(
         pipeline_stage=stage,
         zoho_task_id=run.zoho_task_id,
         zoho_config=config,
@@ -1397,6 +1451,12 @@ async def _update_zoho(db: AsyncSession, run: PipelineRun, project: Project, sta
         portal_name=portal_override,
         project_id=project_override,
     )
+    if res.success and (res.output or "").startswith("Updated to "):
+        from app.services.zoho_sync import record_zoho_status
+        try:
+            await record_zoho_status(str(run.id), res.output[len("Updated to "):].strip())
+        except Exception as exc:  # noqa: BLE001 — mirroring must never break the pipeline
+            publish_log(str(run.id), f"[Orchestrator] Could not record Zoho status locally: {exc}")
 
 
 def _fmt_plan_comment(plan_content: str) -> str:
@@ -1739,6 +1799,17 @@ def _normalise_mongo_filter(raw: str) -> str | None:
 def _uses_workspace_services(project: Project) -> bool:
     """Multi-service test starts are workspace-only (VS Code tasks / workspace_services)."""
     return bool(getattr(project, "workspace_file", None) and getattr(project, "workspace_services", None))
+
+
+def _uses_external_server(project: Project) -> bool:
+    """Server Port set but no Server Start Command (and no workspace services): the user runs the
+    app themselves on exactly that port. AutoDev only connects to it — never starts, remaps or
+    kills it."""
+    return bool(
+        project.server_port
+        and not (project.server_start_command or "").strip()
+        and not _uses_workspace_services(project)
+    )
 
 
 def _workspace_service_list(project: Project) -> list[dict]:
@@ -2250,6 +2321,20 @@ def _extract_scenarios_from_plan(plan_content: str) -> list[dict]:
         })
 
     return scenarios
+
+
+def _attach_scenario_reasons(output: str, scenarios: list[dict]) -> None:
+    """Store each scenario's "Result: ..." line from the browser report on scenario['result'] (the failure
+    reason for failed ones), so the UI can show why without opening the full report."""
+    for s in scenarios:
+        m = re.search(
+            r'###\s*Scenario:\s*' + re.escape(s['name']) + r'.*?[-*]\s*Result:\s*(.+?)(?=\n\s*(?:###|##|[-*]\s*Status:)|\Z)',
+            output or "", re.IGNORECASE | re.DOTALL,
+        )
+        if m:
+            s['result'] = m.group(1).strip()[:1500]
+        elif s.get('status') == 'failed' and not s.get('result'):
+            s['result'] = "Not reported by the browser test (no result for this scenario in its report)."
 
 
 def _parse_per_scenario_results(output: str, scenarios: list[dict]) -> dict[str, str]:

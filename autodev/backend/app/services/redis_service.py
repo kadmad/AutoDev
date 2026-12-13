@@ -163,9 +163,10 @@ def get_log_buffer(run_id: str) -> list[str]:
     return redis_client.lrange(f"pipeline:logbuf:{run_id}", 0, -1)
 
 
-def publish_pipeline_event(user_id: str, run_id: str, status: str, stage: str):
+def publish_pipeline_event(user_id: str, run_id: str, status: str, stage: str, extra: dict | None = None):
     """Publish a pipeline state change to the user-level channel for Dashboard WebSocket."""
     message = json.dumps({
+        **(extra or {}),
         "type": "pipeline_update",
         "run_id": run_id,
         "status": status,

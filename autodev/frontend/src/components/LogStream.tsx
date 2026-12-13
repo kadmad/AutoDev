@@ -63,6 +63,8 @@ export default function LogStream({ runId, isActive, onMessage }: Props) {
         try {
           const data = JSON.parse(e.data) as LogLine
           onMessage?.(data)
+          // Machine markers (live test status/progress) drive the UI; don't show them as log lines
+          if (data.line?.startsWith('__SCENARIO_')) return
           setLines((prev) => [...prev.slice(-2000), data])
         } catch {
           setLines((prev) => [...prev.slice(-2000), { type: 'log', line: e.data }])
