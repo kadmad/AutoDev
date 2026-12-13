@@ -9,7 +9,7 @@ docker-compose up -d
 sleep 3
 
 # 2. Start backend
-echo "[2/4] Starting FastAPI backend (port 8000)..."
+echo "[2/4] Starting FastAPI backend (port 5001)..."
 cd backend
 if [ ! -f ".env" ]; then
   cp .env.example .env
@@ -48,8 +48,8 @@ cd ..
 echo ""
 echo "=== AutoDev Running ==="
 echo "  UI:      http://localhost:3000"
-echo "  API:     http://localhost:8000"
-echo "  API docs: http://localhost:8000/docs"
+echo "  API:     http://localhost:5001"
+echo "  API docs: http://localhost:5001/docs"
 echo ""
 echo "Press Ctrl+C to stop all services"
 

@@ -32,7 +32,7 @@ Zoho task assigned ──► AutoDev ──► Claude plans ──► you review
                        └────────────┬─────────────┘
                                     │
                        ┌────────────▼─────────────┐        ┌───────────────┐
-  Zoho / GitHub ──────►│ FastAPI backend (:8000)  │◄──────►│ PostgreSQL    │
+  Zoho / GitHub ──────►│ FastAPI backend (:5001)  │◄──────►│ PostgreSQL    │
   webhooks             │  REST + WebSockets       │        │ (autodev_db)  │
                        └────────────┬─────────────┘        └───────────────┘
                                     │ enqueue job / pub-sub logs
@@ -187,7 +187,7 @@ cd frontend && npm install && cd ..
 # or: make dev      # same idea using the Makefile
 ```
 
-Then open **http://localhost:3000** (API docs at http://localhost:8000/docs).
+Then open **http://localhost:3000** (API docs at http://localhost:5001/docs).
 
 > **Homebrew vs Docker.** `start.sh` / `make dev` call `docker compose up`, which starts Postgres on
 > `autodev:autodev_password` — that does **not** match a Homebrew-style `DATABASE_URL` in `backend/.env`.
@@ -261,7 +261,7 @@ skipped, so they are never open to the internet:
 
 | `TASK_ASSIGN_SECRET` | Behaviour |
 |---|---|
-| empty (default) | **Local-only**: only direct loopback callers are accepted. Anything carrying proxy headers (`X-Forwarded-For`, `CF-Connecting-IP`, ...) or coming from another host gets **403**. Plain `curl localhost:8000/task-assign ...` keeps working. |
+| empty (default) | **Local-only**: only direct loopback callers are accepted. Anything carrying proxy headers (`X-Forwarded-For`, `CF-Connecting-IP`, ...) or coming from another host gets **403**. Plain `curl localhost:5001/task-assign ...` keeps working. |
 | set | Caller must send `X-AutoDev-Token: <secret>` (or `?token=<secret>`), otherwise **401**. Required as soon as you expose the API through a tunnel. |
 
 GitHub deliveries use their HMAC signature (`GITHUB_WEBHOOK_SECRET`) and need no extra token. Re-deliveries for a
@@ -271,7 +271,7 @@ Zoho task that already has an unfinished pipeline are ignored.
 without a valid state are rejected (CSRF). Zoho data centres other than `.com` are supported via the
 `accounts-server` the redirect reports (only genuine `accounts.zoho.<tld>` hosts are accepted).
 
-`frontend/.env` (optional): `VITE_BACKEND_URL=http://localhost:8000` makes the UI call the backend directly
+`frontend/.env` (optional): `VITE_BACKEND_URL=http://localhost:5001` makes the UI call the backend directly
 instead of going through the Vite proxy (leave it unset to use the proxy).
 
 ## Running services individually
@@ -280,7 +280,7 @@ Open three terminals.
 
 ```bash
 # Backend (from autodev/backend)
-./venv/bin/uvicorn app.main:app --port 8000 --reload --reload-dir app --timeout-graceful-shutdown 5
+./venv/bin/uvicorn app.main:app --port 5001 --reload --reload-dir app --timeout-graceful-shutdown 5
 
 # Worker (from autodev/backend) — the env var avoids a macOS fork crash
 OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES ./venv/bin/rq worker pipeline:default pipeline:agents --url redis://localhost:6379
@@ -295,7 +295,7 @@ Useful Make targets: `make install`, `make dev`, `make backend`, `make worker`, 
 
 Reset the database: `dropdb autodev_db && createdb autodev_db`.
 
-Health checks: `curl localhost:8000/health` · `curl localhost:8000/api/v1/setup/status` (`{"completed": true}` once a user exists).
+Health checks: `curl localhost:5001/health` · `curl localhost:5001/api/v1/setup/status` (`{"completed": true}` once a user exists).
 
 ## Project layout
 
@@ -329,7 +329,7 @@ autodev/
 │   │   ├── pages/               # Dashboard, Projects, ProjectForm, PipelineDetail, PlanReview,
 │   │   │                        # TestResults, Settings, ClaudeSetup, Setup, Login, *Callback
 │   │   └── components/          # Layout, LogStream, PipelineStages, StatusBadge, PlanContent, ...
-│   └── vite.config.ts           # port 3000; proxies /api → :8000 and /ws → ws://:8000
+│   └── vite.config.ts           # port 3000; proxies /api → :5001 and /ws → ws://:5001
 ├── docker-compose.yml           # Postgres 15 + Redis 7 (alternative to Homebrew)
 ├── Makefile · start.sh
 └── CLAUDE.md                    # guidance for Claude Code working in this repo
@@ -344,7 +344,7 @@ autodev/
 ## API overview
 
 All `/api/v1/*` routes require `Authorization: Bearer <jwt>` except `setup`, `login`, `setup/status` and the webhooks.
-Interactive docs: http://localhost:8000/docs.
+Interactive docs: http://localhost:5001/docs.
 
 | Area | Endpoints |
 |---|---|
@@ -365,7 +365,7 @@ Interactive docs: http://localhost:8000/docs.
 **From Zoho** (webhook/custom function on task assignment):
 
 ```
-POST http://<host>:8000/task-assign?task_owner=<email>&description=<text>&task_id=<zoho task id>&platform=zoho
+POST http://<host>:5001/task-assign?task_owner=<email>&description=<text>&task_id=<zoho task id>&platform=zoho
      (+ header  X-AutoDev-Token: <TASK_ASSIGN_SECRET>  whenever the request is not from localhost)
 ```
 
@@ -373,7 +373,7 @@ The owner is matched to an AutoDev user (by AutoDev email or linked Zoho email),
 project id → Zoho project name → AutoDev project name → the user's first project. For a public URL during local
 development, tunnel with e.g. `cloudflared`.
 
-**GitHub webhook:** repo → Settings → Webhooks → payload URL `http://<host>:8000/github-webhook`, content type
+**GitHub webhook:** repo → Settings → Webhooks → payload URL `http://<host>:5001/github-webhook`, content type
 `application/json`, secret = `GITHUB_WEBHOOK_SECRET`, events: Pull requests, reviews, review comments, issue comments.
 
 ## Tests
@@ -398,7 +398,7 @@ cancel flag / run lock / process registry (needs the local Redis). Frontend: `np
 | Nested-Claude error | Handled — `CLAUDECODE` is stripped before spawning; don't re-add it. |
 | Push to GitHub fails | The project directory must already be a git repo with a reachable remote; reconnect GitHub in Settings. |
 | UI redirects to `/login` unexpectedly | JWT expired (60 min default) or `SECRET_KEY` changed. |
-| Port 8000/3000 busy | `lsof -ti:8000 \| xargs kill` (or `make stop`). |
+| Port 5001/3000 busy | `lsof -ti:5001 \| xargs kill` (or `make stop`). |
 | `403 This endpoint only accepts local requests` | You called `/task-assign`/a webhook through a tunnel without `TASK_ASSIGN_SECRET`. Set it and send `X-AutoDev-Token`. |
 | Run shows *"Pipeline was interrupted ..."* | The worker died mid-stage; the reaper failed it. Press **Continue**. |
 | Stored GitHub/Zoho tokens suddenly "expired" | `ENCRYPTION_KEY` was changed (tokens can't be decrypted): reconnect the integration. |

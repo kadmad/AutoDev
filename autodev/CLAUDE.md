@@ -20,7 +20,7 @@ brew services start redis
 createdb autodev_db            # first time only
 
 # Backend (from autodev/backend/)
-./venv/bin/uvicorn app.main:app --port 8000 --reload --reload-dir app --timeout-graceful-shutdown 5
+./venv/bin/uvicorn app.main:app --port 5001 --reload --reload-dir app --timeout-graceful-shutdown 5
 
 # rq worker (separate terminal, from autodev/backend/)
 OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES ./venv/bin/rq worker pipeline:default pipeline:agents --url redis://localhost:6379
@@ -33,7 +33,7 @@ npm run dev
 
 **`./start.sh` / `make dev` caveat:** both run `docker compose up -d` (Postgres 15 as `autodev:autodev_password` on :5432, Redis 7), then start the backend (via `api_watchdog.sh`, which health-checks `/api/v1/setup/status` and restarts uvicorn), the worker, and Vite. That conflicts with a Homebrew Postgres already bound to :5432 and with the `.env` `DATABASE_URL` below. Both scripts copy `backend/.env.example` to `.env` if missing; that example carries the docker `DATABASE_URL` and no Zoho/GitHub keys. Use the individual commands above, or switch `DATABASE_URL` to the docker credentials.
 
-**Ports:** Frontend 3000 · Backend 8000 · API docs http://localhost:8000/docs · health `GET /health`. A `{"completed": false}` from `GET /api/v1/setup/status` means no user exists yet — open the UI and go through `/setup`.
+**Ports:** Frontend 3000 · Backend 5001 · API docs http://localhost:5001/docs · health `GET /health`. A `{"completed": false}` from `GET /api/v1/setup/status` means no user exists yet — open the UI and go through `/setup`.
 
 ## Database
 
@@ -169,7 +169,7 @@ Status `imported` = saved, never enqueued, ignored by the reaper. `POST /pipelin
 
 ## Frontend Architecture
 
-Vite 7 + React 18 + React Router 7 + TypeScript + Tailwind (Node 20.19+). `vite.config.ts` serves on 3000 and proxies `/api` → `localhost:8000` and `/ws` → `ws://localhost:8000`. `frontend/.env` may set `VITE_BACKEND_URL` to bypass the proxy (`api.ts` then calls the backend directly, and `makeWsUrl()` derives the WS URL from it).
+Vite 7 + React 18 + React Router 7 + TypeScript + Tailwind (Node 20.19+). `vite.config.ts` serves on 3000 and proxies `/api` → `localhost:5001` and `/ws` → `ws://localhost:5001`. `frontend/.env` may set `VITE_BACKEND_URL` to bypass the proxy (`api.ts` then calls the backend directly, and `makeWsUrl()` derives the WS URL from it).
 
 - **Routing (`App.tsx`)** — public: `/login`, `/setup`, `/zoho-callback`, `/github-callback`; with a token: `/`, `/projects`, `/projects/new`, `/projects/:id/edit`, `/projects/:id/claude-setup`, `/pipelines/:runId`, `/settings` inside `Layout`.
 - **`AuthContext`** — JWT in `localStorage["autodev_token"]`, shared via context. Login state changes in `App.tsx` only propagate if this context is used; per-component `useState` for auth does not.

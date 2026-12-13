@@ -1862,7 +1862,7 @@ async def _terminate_started_services(started: list, run_id: str):
 
 # Ports that belong to AutoDev itself or to common local infrastructure. A per-run test-server port
 # is never allowed to land on one of these, and _kill_port() refuses to touch them.
-PROTECTED_PORTS = frozenset({22, 80, 443, 3000, 3306, 5173, 5432, 6379, 8000, 8080, 27017})
+PROTECTED_PORTS = frozenset({22, 80, 443, 3000, 3306, 5001, 5173, 5432, 6379, 8000, 8080, 27017})
 
 
 def _get_run_port(run_id: str, base_port: int) -> int:

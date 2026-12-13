@@ -4,7 +4,7 @@
 
 BACKEND_DIR="$(cd "$(dirname "$0")" && pwd)"
 VENV="$BACKEND_DIR/venv/bin"
-PORT=8000
+PORT=5001
 HEALTH_URL="http://localhost:$PORT/api/v1/setup/status"
 LOG_FILE="/tmp/uvicorn.log"
 CHECK_INTERVAL=20   # seconds between health checks

@@ -23,7 +23,7 @@ help:
 	@echo ""
 	@echo "  $(CYAN)make install$(RESET)        Install all backend + frontend dependencies"
 	@echo "  $(CYAN)make dev$(RESET)            Start full stack (infra + backend + worker + frontend)"
-	@echo "  $(CYAN)make backend$(RESET)        Start FastAPI backend only  (port 8000)"
+	@echo "  $(CYAN)make backend$(RESET)        Start FastAPI backend only  (port 5001)"
 	@echo "  $(CYAN)make worker$(RESET)         Start rq pipeline worker only"
 	@echo "  $(CYAN)make frontend$(RESET)       Start React frontend only   (port 3000)"
 	@echo "  $(CYAN)make infra-up$(RESET)       Start PostgreSQL + Redis via Docker"
@@ -96,8 +96,8 @@ db-reset:
 .PHONY: backend worker frontend
 
 backend:
-	@echo "$(BOLD)[backend] Starting FastAPI on :8000…$(RESET)"
-	@cd $(BACKEND_DIR) && ../$(UVICORN) app.main:app --port 8000 --reload --reload-dir app --timeout-graceful-shutdown 5
+	@echo "$(BOLD)[backend] Starting FastAPI on :5001…$(RESET)"
+	@cd $(BACKEND_DIR) && ../$(UVICORN) app.main:app --port 5001 --reload --reload-dir app --timeout-graceful-shutdown 5
 
 worker:
 	@echo "$(BOLD)[worker] Starting rq worker…$(RESET)"
@@ -115,7 +115,7 @@ frontend:
 
 dev: infra-up
 	@echo "$(BOLD)[backend] Starting…$(RESET)"
-	@cd $(BACKEND_DIR) && ../$(UVICORN) app.main:app --port 8000 --reload --reload-dir app --timeout-graceful-shutdown 5 >> /tmp/autodev-backend.log 2>&1 & \
+	@cd $(BACKEND_DIR) && ../$(UVICORN) app.main:app --port 5001 --reload --reload-dir app --timeout-graceful-shutdown 5 >> /tmp/autodev-backend.log 2>&1 & \
 		echo $$! > /tmp/autodev-backend.pid
 	@sleep 2
 	@echo "$(BOLD)[worker] Starting…$(RESET)"
@@ -128,8 +128,8 @@ dev: infra-up
 	@echo ""
 	@echo "$(GREEN)$(BOLD)AutoDev running$(RESET)"
 	@echo "  UI:       http://localhost:3000"
-	@echo "  API:      http://localhost:8000"
-	@echo "  API docs: http://localhost:8000/docs"
+	@echo "  API:      http://localhost:5001"
+	@echo "  API docs: http://localhost:5001/docs"
 	@echo ""
 	@echo "  Logs:  tail -f /tmp/autodev-backend.log"
 	@echo "         tail -f /tmp/autodev-worker.log"
@@ -148,7 +148,7 @@ stop:
 	@-cat /tmp/autodev-backend.pid  2>/dev/null | xargs kill 2>/dev/null; rm -f /tmp/autodev-backend.pid
 	@-cat /tmp/autodev-worker.pid   2>/dev/null | xargs kill 2>/dev/null; rm -f /tmp/autodev-worker.pid
 	@-cat /tmp/autodev-frontend.pid 2>/dev/null | xargs kill 2>/dev/null; rm -f /tmp/autodev-frontend.pid
-	@-lsof -ti:8000 | xargs kill -9 2>/dev/null || true
+	@-lsof -ti:5001 | xargs kill -9 2>/dev/null || true
 	@-lsof -ti:3000 | xargs kill -9 2>/dev/null || true
 	@docker compose stop
 	@echo "$(GREEN)All services stopped$(RESET)"

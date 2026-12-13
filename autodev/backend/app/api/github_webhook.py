@@ -2,7 +2,7 @@
 /github-webhook  — receives GitHub PR events (no JWT required).
 
 Set up in GitHub → repo → Settings → Webhooks:
-  Payload URL : http://<your-server>:8000/github-webhook
+  Payload URL : http://<your-server>:5001/github-webhook
   Content type: application/json
   Secret      : value of GITHUB_WEBHOOK_SECRET in backend/.env
   Events      : Pull requests, Pull request reviews, Pull request review comments, Issue comments

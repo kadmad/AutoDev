@@ -21,7 +21,7 @@ async def test_kill_port_refuses_protected_ports(monkeypatch):
         raise AssertionError("subprocess spawned for a protected port")
 
     monkeypatch.setattr(o.asyncio, "create_subprocess_exec", fake_exec)
-    for port in (8000, 3000, 5432, 6379):
+    for port in (5001, 8000, 3000, 5432, 6379):
         await o._kill_port(port)
     assert not called
 

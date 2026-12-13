@@ -76,7 +76,7 @@ export default function Settings() {
         <div className="rounded-lg bg-gray-50 border p-3 text-xs text-gray-600 space-y-1">
           <p className="font-medium">Zoho Webhook URL</p>
           <code className="block bg-white border rounded px-2 py-1 break-all select-all">
-            {'http://localhost:8000/task-assign?task_owner=${Task.CREATEDBY.EMAIL}&description=${Task.DESCRIPTION}&task_id=${Task.ID_LONG}&platform=zoho'}
+            {'http://localhost:5001/task-assign?task_owner=${Task.CREATEDBY.EMAIL}&description=${Task.DESCRIPTION}&task_id=${Task.ID_LONG}&platform=zoho'}
           </code>
           <p className="text-red-700 font-semibold">⚠ Must use <code>Task.ID_LONG</code> (numeric, e.g. 4847260000000123456) — NOT <code>Task.TASKID</code> (e.g. TA1-T1). Using the short ID will cause Zoho status updates to fail.</p>
         </div>
