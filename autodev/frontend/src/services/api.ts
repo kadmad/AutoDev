@@ -106,6 +106,7 @@ export interface Project {
   human_intervention?: boolean
   import_open_tasks?: boolean
   zoho_import_statuses?: string | null
+  create_feature_branch?: boolean
   auto_create_pr?: boolean
   created_at: string
   updated_at: string
@@ -153,6 +154,7 @@ export interface PipelineRun {
   human_intervention?: boolean
   server_port?: number | null
   test_server_url?: string | null
+  create_feature_branch?: boolean | null
   created_at: string
   updated_at: string
   plans?: Plan[]

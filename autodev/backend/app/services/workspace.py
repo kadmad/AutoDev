@@ -402,9 +402,50 @@ async def create_workspace_worktrees(
     return staging, entries, warnings
 
 
+async def workspace_inplace_entries(repos: list) -> tuple[str, list[dict], list[str]]:
+    """Build workspace entries that point at the live checkout (current branch) — no worktree.
+
+    Used when create_feature_branch is off. Never pass these to remove_worktree cleanup.
+    Returns (staging_hint, entries, warnings). staging_hint is the first repo path (Claude cwd).
+    """
+    entries: list[dict] = []
+    warnings: list[str] = []
+    for repo in repos:
+        path = os.path.realpath(repo.path)
+        if not os.path.isdir(path):
+            warnings.append(f"{repo.name}: path missing ({path})")
+            continue
+        rc, branch, err = await git(path, "rev-parse", "--abbrev-ref", "HEAD")
+        if rc != 0 or not branch or branch == "HEAD":
+            warnings.append(f"{repo.name}: could not read current branch ({err or branch})")
+            branch = branch if branch and branch != "HEAD" else "HEAD"
+        _, head, _ = await git(path, "rev-parse", "HEAD")
+        entries.append({
+            "name": repo.name,
+            "repo_path": path,
+            "worktree_path": path,  # same as repo — agents write in place
+            "branch": branch,
+            "base_branch": branch,
+            "start_point": branch,
+            "provider": repo.provider,
+            "repo_full_name": repo.repo_full_name,
+            "https_url": repo.https_url,
+            "remote_url": repo.remote_url,
+            "head_before": head,
+            "inplace": True,
+        })
+    staging = entries[0]["worktree_path"] if entries else ""
+    return staging, entries, warnings
+
+
 async def cleanup_workspace(entries: list[dict] | None, staging: Optional[str]):
-    """Remove every worktree + branch of a workspace run and the staging directory."""
+    """Remove every worktree + branch of a workspace run and the staging directory.
+
+    Skips inplace entries (create_feature_branch=off) so we never delete the real checkout.
+    """
     for e in entries or []:
+        if e.get("inplace") or e.get("worktree_path") == e.get("repo_path"):
+            continue
         await remove_worktree(e["repo_path"], e["worktree_path"], e.get("branch"))
     # only ever delete inside the configured workspaces directory
     base = os.path.realpath(os.path.expanduser(settings.WORKSPACES_DIR))

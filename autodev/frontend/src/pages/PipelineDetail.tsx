@@ -429,18 +429,20 @@ export default function PipelineDetail() {
           <div className="text-sm text-teal-900">
             <div className="font-medium">Changes are ready locally — no PR was opened</div>
             <div className="text-xs text-teal-700 mt-0.5">
-              Auto-create PR is off for this project. Review the branch
-              {run.feature_branch ? <> (<code className="font-mono">{run.feature_branch}</code>)</> : null}
-              {' '}and open PRs yourself, or create them from here.
+              {run.create_feature_branch === false
+                ? <>Wrote on the current branch{run.feature_branch ? <> (<code className="font-mono">{run.feature_branch}</code>)</> : null}. Review and commit/push yourself — PRs are disabled for this mode.</>
+                : <>Auto-create PR is off for this project. Review the branch{run.feature_branch ? <> (<code className="font-mono">{run.feature_branch}</code>)</> : null} and open PRs yourself, or create them from here.</>}
             </div>
           </div>
-          <button
-            onClick={handleCreatePrs}
-            disabled={creatingPrs}
-            className="shrink-0 rounded-lg bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-          >
-            {creatingPrs ? 'Starting…' : 'Create PRs now'}
-          </button>
+          {run.create_feature_branch !== false && (
+            <button
+              onClick={handleCreatePrs}
+              disabled={creatingPrs}
+              className="shrink-0 rounded-lg bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+            >
+              {creatingPrs ? 'Starting…' : 'Create PRs now'}
+            </button>
+          )}
         </div>
       )}
 

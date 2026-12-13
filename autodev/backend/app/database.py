@@ -68,6 +68,7 @@ _SCHEMA_PATCHES = [
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS workspace_services JSON;",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS import_open_tasks BOOLEAN NOT NULL DEFAULT false;",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS zoho_import_statuses TEXT;",
+    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS create_feature_branch BOOLEAN NOT NULL DEFAULT true;",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS auto_create_pr BOOLEAN NOT NULL DEFAULT false;",
     "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS workspace_repos JSON;",
     "ALTER TABLE merge_requests ADD COLUMN IF NOT EXISTS repo_name VARCHAR(255);",

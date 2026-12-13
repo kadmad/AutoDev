@@ -48,8 +48,12 @@ class Project(Base):
     import_open_tasks: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     # Comma-separated Zoho status names to import (e.g. "Open, In Progress"). Empty = all non-closed.
     zoho_import_statuses: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # When True (default): fork a feature branch from base_branch (worktree) for changes.
+    # When False: write changes on the currently checked-out branch; auto_create_pr is forced off.
+    create_feature_branch: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     # When True, after tests AutoDev commits/pushes and opens PRs against base_branch (per repo for workspaces).
     # When False, changes stay in local worktrees/branches for you to review and raise PRs yourself.
+    # Requires create_feature_branch=True.
     auto_create_pr: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

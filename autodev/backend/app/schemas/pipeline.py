@@ -101,6 +101,7 @@ class PipelineRunResponse(BaseModel):
     human_intervention: bool = True
     server_port: Optional[int] = None         # from project — used to build localhost links in manual tests
     test_server_url: Optional[str] = None     # active server URL during testing/test_review stage
+    create_feature_branch: Optional[bool] = None  # from project — gates Create PRs on local_ready
     created_at: datetime
     updated_at: datetime
     plans: List[PlanResponse] = []

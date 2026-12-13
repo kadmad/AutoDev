@@ -16,7 +16,18 @@ router = APIRouter()
 
 
 # Columns that cannot be NULL — a null in an update payload means "leave unchanged".
-_NOT_NULL_FIELDS = {"name", "base_branch", "human_intervention", "import_open_tasks", "auto_create_pr"}
+_NOT_NULL_FIELDS = {
+    "name", "base_branch", "human_intervention", "import_open_tasks",
+    "create_feature_branch", "auto_create_pr",
+}
+
+
+def _coerce_branch_pr_flags(data: dict) -> dict:
+    """auto_create_pr requires create_feature_branch; force PR off when branching is off."""
+    create_branch = data.get("create_feature_branch", True)
+    if create_branch is False:
+        data["auto_create_pr"] = False
+    return data
 
 
 # NOTE: static paths must be declared BEFORE "/projects/{project_id}", otherwise
@@ -93,6 +104,7 @@ async def create_project(
     # Multi-service starts are workspace-only
     if not project_data.get("workspace_file"):
         project_data["workspace_services"] = None
+    project_data = _coerce_branch_pr_flags(project_data)
     project = Project(user_id=current_user.id, **project_data)
     db.add(project)
     await db.commit()
@@ -147,6 +159,18 @@ async def update_project(
     effective_ws = updates["workspace_file"] if "workspace_file" in updates else project.workspace_file
     if not effective_ws:
         updates["workspace_services"] = None
+    # Merge with current flags so coerce sees the full picture
+    merged = {
+        "create_feature_branch": updates.get(
+            "create_feature_branch", getattr(project, "create_feature_branch", True)
+        ),
+        "auto_create_pr": updates.get(
+            "auto_create_pr", getattr(project, "auto_create_pr", False)
+        ),
+    }
+    coerced = _coerce_branch_pr_flags(merged)
+    if "create_feature_branch" in updates or coerced["auto_create_pr"] != getattr(project, "auto_create_pr", False):
+        updates["auto_create_pr"] = coerced["auto_create_pr"]
     for field, value in updates.items():
         setattr(project, field, value)
 

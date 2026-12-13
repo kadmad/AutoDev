@@ -40,6 +40,7 @@ export default function ProjectForm() {
     workspace_file: '',
     import_open_tasks: false,
     zoho_import_statuses: '',
+    create_feature_branch: true,
     auto_create_pr: false,
   })
   const [workspaceServices, setWorkspaceServices] = useState<WorkspaceService[]>([])
@@ -109,7 +110,8 @@ export default function ProjectForm() {
           workspace_file: p.workspace_file || '',
           import_open_tasks: p.import_open_tasks === true,
           zoho_import_statuses: p.zoho_import_statuses || '',
-          auto_create_pr: p.auto_create_pr === true,
+          create_feature_branch: p.create_feature_branch !== false,
+          auto_create_pr: p.auto_create_pr === true && p.create_feature_branch !== false,
         })
         setWorkspaceServices(
           (p.workspace_services || []).map((s) => ({
@@ -217,7 +219,8 @@ export default function ProjectForm() {
         workspace_file: dirMode === 'workspace' ? (form.workspace_file.trim() || null) : null,
         import_open_tasks: form.import_open_tasks,
         zoho_import_statuses: form.zoho_import_statuses.trim() || null,
-        auto_create_pr: form.auto_create_pr,
+        create_feature_branch: form.create_feature_branch,
+        auto_create_pr: form.create_feature_branch ? form.auto_create_pr : false,
         pr_checklist: form.pr_checklist.filter(Boolean),
         git_provider: form.git_provider || null,
         repo_full_name: form.repo_full_name || null,
@@ -331,7 +334,7 @@ export default function ProjectForm() {
                 { label: 'Plan Review',     auto: !form.human_intervention },
                 { label: 'Manual Testing',  auto: !form.human_intervention },
                 { label: 'Playwright Tests',auto: false },
-                { label: 'Create PR',       auto: form.auto_create_pr },
+                { label: 'Create PR',       auto: form.create_feature_branch && form.auto_create_pr },
               ].map((step) => (
                 <span
                   key={step.label}
@@ -386,47 +389,101 @@ export default function ProjectForm() {
         </section>
 
 
-        {/* Auto-create PRs */}
-        <section className="rounded-xl border bg-white p-5">
-          <h2 className="font-semibold mb-1">Pull requests</h2>
-          <p className="text-xs text-gray-500 mb-3">
-            When on, AutoDev commits, pushes, and opens a PR against the project base branch
-            (one PR per changed repo in a workspace). When off, changes stay local for you to review and raise yourself — no further PR steps.
-          </p>
+        {/* Feature branch + Auto-create PRs */}
+        <section className="rounded-xl border bg-white p-5 space-y-4">
+          <div>
+            <h2 className="font-semibold mb-1">Git branch &amp; pull requests</h2>
+            <p className="text-xs text-gray-500 mb-3">
+              Choose whether AutoDev forks a feature branch from the base branch, or writes on the branch you already have checked out.
+              Auto-create PRs is only available when a feature branch is created.
+            </p>
+          </div>
+
           <div
             className={`relative rounded-xl border-2 p-4 cursor-pointer transition-all select-none ${
-              form.auto_create_pr ? 'border-teal-400 bg-teal-50' : 'border-gray-200 bg-gray-50'
+              form.create_feature_branch ? 'border-sky-400 bg-sky-50' : 'border-gray-200 bg-gray-50'
             }`}
-            onClick={() => setForm((prev) => ({ ...prev, auto_create_pr: !prev.auto_create_pr }))}
+            onClick={() => setForm((prev) => {
+              const next = !prev.create_feature_branch
+              return {
+                ...prev,
+                create_feature_branch: next,
+                auto_create_pr: next ? prev.auto_create_pr : false,
+              }
+            })}
           >
             <div className="flex items-start justify-between gap-4">
               <div className="flex-1">
                 <div className="flex items-center gap-2 mb-1">
-                  <span className={`text-sm font-semibold ${form.auto_create_pr ? 'text-teal-800' : 'text-gray-800'}`}>
-                    Auto-create PRs
+                  <span className={`text-sm font-semibold ${form.create_feature_branch ? 'text-sky-800' : 'text-gray-800'}`}>
+                    Create feature branch
                   </span>
                   <span className={`text-xs rounded-full px-2 py-0.5 font-medium ${
-                    form.auto_create_pr ? 'bg-teal-100 text-teal-700' : 'bg-gray-200 text-gray-600'
+                    form.create_feature_branch ? 'bg-sky-100 text-sky-700' : 'bg-gray-200 text-gray-600'
                   }`}>
-                    {form.auto_create_pr ? 'ON' : 'OFF'}
+                    {form.create_feature_branch ? 'ON' : 'OFF'}
                   </span>
                 </div>
                 <p className="text-xs text-gray-600 leading-relaxed">
-                  {form.auto_create_pr
-                    ? 'After tests, AutoDev opens PRs to the base branch for each changed repository.'
-                    : 'After tests, the pipeline stops with local branches/worktrees only. Raise PRs yourself when ready.'}
+                  {form.create_feature_branch
+                    ? 'Forks a task branch from the base branch (worktree). Changes stay isolated; you can auto-create a PR to base.'
+                    : 'Writes on the currently checked-out branch in your project dirs. No new branch, no PR path.'}
                 </p>
               </div>
               <div className={`shrink-0 mt-0.5 w-11 h-6 rounded-full transition-colors relative ${
-                form.auto_create_pr ? 'bg-teal-500' : 'bg-gray-300'
+                form.create_feature_branch ? 'bg-sky-500' : 'bg-gray-300'
               }`}>
                 <div className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
-                  form.auto_create_pr ? 'translate-x-5' : 'translate-x-0.5'
+                  form.create_feature_branch ? 'translate-x-5' : 'translate-x-0.5'
                 }`} />
               </div>
             </div>
           </div>
-          <p className="mt-3 text-xs text-gray-500">
+
+          <div
+            className={`relative rounded-xl border-2 p-4 transition-all select-none ${
+              !form.create_feature_branch
+                ? 'border-gray-100 bg-gray-50 opacity-60 cursor-not-allowed'
+                : form.auto_create_pr
+                  ? 'border-teal-400 bg-teal-50 cursor-pointer'
+                  : 'border-gray-200 bg-gray-50 cursor-pointer'
+            }`}
+            onClick={() => {
+              if (!form.create_feature_branch) return
+              setForm((prev) => ({ ...prev, auto_create_pr: !prev.auto_create_pr }))
+            }}
+            title={!form.create_feature_branch ? 'Turn on “Create feature branch” to enable Auto-create PRs' : undefined}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex-1">
+                <div className="flex items-center gap-2 mb-1">
+                  <span className={`text-sm font-semibold ${form.auto_create_pr && form.create_feature_branch ? 'text-teal-800' : 'text-gray-800'}`}>
+                    Auto-create PRs
+                  </span>
+                  <span className={`text-xs rounded-full px-2 py-0.5 font-medium ${
+                    form.auto_create_pr && form.create_feature_branch ? 'bg-teal-100 text-teal-700' : 'bg-gray-200 text-gray-600'
+                  }`}>
+                    {form.create_feature_branch && form.auto_create_pr ? 'ON' : 'OFF'}
+                  </span>
+                </div>
+                <p className="text-xs text-gray-600 leading-relaxed">
+                  {!form.create_feature_branch
+                    ? 'Disabled while writing on the current branch. Enable “Create feature branch” first.'
+                    : form.auto_create_pr
+                      ? 'After tests, AutoDev opens PRs to the base branch for each changed repository.'
+                      : 'After tests, the pipeline stops with local branches/worktrees only. Raise PRs yourself when ready.'}
+                </p>
+              </div>
+              <div className={`shrink-0 mt-0.5 w-11 h-6 rounded-full transition-colors relative ${
+                form.create_feature_branch && form.auto_create_pr ? 'bg-teal-500' : 'bg-gray-300'
+              }`}>
+                <div className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                  form.create_feature_branch && form.auto_create_pr ? 'translate-x-5' : 'translate-x-0.5'
+                }`} />
+              </div>
+            </div>
+          </div>
+          <p className="text-xs text-gray-500">
             Only one AI stage runs at a time per project (planning / developing / …). Other projects can run in parallel.
             Feature branches are named from the Zoho task number (e.g. <code>autodev/TA1-T24-…</code>) off the base branch.
           </p>

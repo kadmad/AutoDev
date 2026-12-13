@@ -295,15 +295,23 @@ async def create_prs_from_local(
 ):
     """Opt-in: open PRs for a run that stopped at local_ready (auto-create PR was off)."""
     result = await db.execute(
-        select(PipelineRun).join(Project).where(
-            PipelineRun.id == run_id, Project.user_id == current_user.id
-        )
+        select(PipelineRun)
+        .join(Project)
+        .options(selectinload(PipelineRun.project))
+        .where(PipelineRun.id == run_id, Project.user_id == current_user.id)
     )
     run = result.scalar_one_or_none()
     if not run:
         raise HTTPException(status_code=404, detail="Pipeline run not found")
     if run.status != "local_ready":
         raise HTTPException(status_code=409, detail="Only runs waiting at local_ready can create PRs this way.")
+    project = run.project
+    if project and not getattr(project, "create_feature_branch", True):
+        raise HTTPException(
+            status_code=400,
+            detail="This project writes on the current branch (create feature branch is off). "
+                   "Turn that on and re-run from developing to open PRs.",
+        )
     _ensure_not_running(run)
     await _ensure_project_ai_idle(db, run.project_id, except_run_id=run.id)
     if run.workspace_repos:
@@ -550,6 +558,8 @@ async def get_pipeline(
         raise HTTPException(status_code=404, detail="Pipeline run not found")
     resp = PipelineRunResponse.model_validate(run)
     resp.server_port = run.project.server_port if run.project else None
+    if run.project is not None:
+        resp.create_feature_branch = getattr(run.project, "create_feature_branch", True)
     # Compute the active test server URL when the pipeline is at the testing/test_review gate
     if run.status in ("testing", "test_review") and run.project:
         from app.agents.orchestrator import (

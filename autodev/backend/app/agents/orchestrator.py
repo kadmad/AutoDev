@@ -328,7 +328,9 @@ async def _setup_feature_branch(project_dir: str, base_branch: str, branch_name:
 
 
 def next_stage_after_tests(project: Project) -> str:
-    """Where to go after testing: create PRs only when the project has auto_create_pr on."""
+    """Where to go after testing: PRs only when feature-branch mode + auto_create_pr are on."""
+    if not getattr(project, "create_feature_branch", True):
+        return "local_ready"
     return "creating_mr" if getattr(project, "auto_create_pr", False) else "local_ready"
 
 
@@ -442,6 +444,7 @@ async def _do_development(db: AsyncSession, run: PipelineRun, project: Project):
 
     await _update_zoho(db, run, project, "developing", comment=_fmt_dev_start_comment(run, project))
 
+    use_feature_branch = getattr(project, "create_feature_branch", True)
     # Pre-compute branch name so we can set up git before running agents
     branch_name = PRC.make_branch_name(
         run.zoho_task_id or str(run.id),
@@ -458,44 +461,62 @@ async def _do_development(db: AsyncSession, run: PipelineRun, project: Project):
     project_dir = project.monolithic_dir or project.backend_dir or project.frontend_dir or "/tmp"
     dual_repo = _is_dual_repo(project)
 
-    # --- Worktree isolation ---
-    # Skip worktrees for dual-repo projects: worktrees are scoped to one git repo
-    # and can't span separate frontend/backend repositories.
-    if dual_repo:
-        worktree_path = None
-        publish_log(run_id, "[Orchestrator] Dual-repo project — skipping worktree isolation")
-    else:
-        worktree_path = await _create_worktree(
-            project_dir, run_id, _dir_base_branch(project, project_dir), branch_name=branch_name,
-        )
-
-    if worktree_path:
-        publish_log(run_id, f"[Orchestrator] Worktree created at {worktree_path} on {branch_name}")
-        run.worktree_path = worktree_path
-        run.worktree_branch = branch_name
+    if not use_feature_branch:
+        # In-place: commit on whatever branch is currently checked out — no new branch / worktree
+        current = await _git_current_branch(project_dir)
+        run.feature_branch = current or "HEAD"
+        run.worktree_branch = run.feature_branch
+        run.worktree_path = None
         await db.commit()
-        # Use worktree paths for all agents
-        wt_monolithic = _worktree_subdir(project_dir, project.monolithic_dir, worktree_path) if project.monolithic_dir else None
-        wt_backend = _worktree_subdir(project_dir, project.backend_dir, worktree_path) if project.backend_dir else None
-        wt_frontend = _worktree_subdir(project_dir, project.frontend_dir, worktree_path) if project.frontend_dir else None
-        effective_project_dir = worktree_path
-        # The worktree is already on its own branch (created by `git worktree add -b`).
-        # No need to run _setup_feature_branch — the branch is already isolated.
-        worktree_branch_name = run.worktree_branch
-    else:
-        publish_log(run_id, "[Orchestrator] Worktree creation skipped — using project dir(s) directly")
+        publish_log(
+            run_id,
+            f"[Orchestrator] create_feature_branch=OFF — writing on current branch "
+            f"'{run.feature_branch}' in project dir(s) (no PR path)",
+        )
         wt_monolithic = project.monolithic_dir
         wt_backend = project.backend_dir
         wt_frontend = project.frontend_dir
         effective_project_dir = project_dir
-        worktree_branch_name = branch_name
-        # Classic path: set up feature branch in each project dir using its own base branch
-        dirs_seen_classic: set[str] = set()
-        for d in [project.monolithic_dir, project.backend_dir, project.frontend_dir]:
-            if d and d not in dirs_seen_classic:
-                dirs_seen_classic.add(d)
-                dir_base = _dir_base_branch(project, d)
-                await _setup_feature_branch(d, dir_base, branch_name, run_id)
+        worktree_branch_name = run.feature_branch
+    else:
+        # --- Worktree isolation ---
+        # Skip worktrees for dual-repo projects: worktrees are scoped to one git repo
+        # and can't span separate frontend/backend repositories.
+        if dual_repo:
+            worktree_path = None
+            publish_log(run_id, "[Orchestrator] Dual-repo project — skipping worktree isolation")
+        else:
+            worktree_path = await _create_worktree(
+                project_dir, run_id, _dir_base_branch(project, project_dir), branch_name=branch_name,
+            )
+
+        if worktree_path:
+            publish_log(run_id, f"[Orchestrator] Worktree created at {worktree_path} on {branch_name}")
+            run.worktree_path = worktree_path
+            run.worktree_branch = branch_name
+            await db.commit()
+            # Use worktree paths for all agents
+            wt_monolithic = _worktree_subdir(project_dir, project.monolithic_dir, worktree_path) if project.monolithic_dir else None
+            wt_backend = _worktree_subdir(project_dir, project.backend_dir, worktree_path) if project.backend_dir else None
+            wt_frontend = _worktree_subdir(project_dir, project.frontend_dir, worktree_path) if project.frontend_dir else None
+            effective_project_dir = worktree_path
+            # The worktree is already on its own branch (created by `git worktree add -b`).
+            # No need to run _setup_feature_branch — the branch is already isolated.
+            worktree_branch_name = run.worktree_branch
+        else:
+            publish_log(run_id, "[Orchestrator] Worktree creation skipped — using project dir(s) directly")
+            wt_monolithic = project.monolithic_dir
+            wt_backend = project.backend_dir
+            wt_frontend = project.frontend_dir
+            effective_project_dir = project_dir
+            worktree_branch_name = branch_name
+            # Classic path: set up feature branch in each project dir using its own base branch
+            dirs_seen_classic: set[str] = set()
+            for d in [project.monolithic_dir, project.backend_dir, project.frontend_dir]:
+                if d and d not in dirs_seen_classic:
+                    dirs_seen_classic.add(d)
+                    dir_base = _dir_base_branch(project, d)
+                    await _setup_feature_branch(d, dir_base, branch_name, run_id)
 
     # Capture HEAD SHA before agents run so we can undo any commits they make
     head_before = await _git_head_sha(effective_project_dir)
@@ -595,27 +616,51 @@ async def _do_workspace_development(db: AsyncSession, run: PipelineRun, project:
     chosen, how = wsvc.select_affected_repos(plan_content, scan.repos)
     publish_log(run_id, f"[Orchestrator] Affected repositories ({how}): " + ", ".join(r.name for r in chosen))
 
+    use_feature_branch = getattr(project, "create_feature_branch", True)
     branch_name = PRC.make_branch_name(
         run.zoho_task_id or run_id,
         run.zoho_task_title or "autodev-task",
         task_number=run.zoho_task_number or "",
     )
-    staging, entries, warnings = await wsvc.create_workspace_worktrees(
-        run_id, chosen, project.base_branch, branch=branch_name,
-    )
-    for w in warnings:
-        publish_log(run_id, f"[Orchestrator] Workspace warning: {w}")
-    if not entries:
-        await _fail(db, run, "Could not create a worktree in any affected repository: " + "; ".join(warnings))
-        return
+
+    if use_feature_branch:
+        staging, entries, warnings = await wsvc.create_workspace_worktrees(
+            run_id, chosen, project.base_branch, branch=branch_name,
+        )
+        for w in warnings:
+            publish_log(run_id, f"[Orchestrator] Workspace warning: {w}")
+        if not entries:
+            await _fail(db, run, "Could not create a worktree in any affected repository: " + "; ".join(warnings))
+            return
+        run.worktree_branch = branch_name
+        run.feature_branch = branch_name
+    else:
+        # In-place on each repo's current branch (no worktree / no new branch / no PR)
+        staging, entries, warnings = await wsvc.workspace_inplace_entries(chosen)
+        for w in warnings:
+            publish_log(run_id, f"[Orchestrator] Workspace warning: {w}")
+        if not entries:
+            await _fail(db, run, "No usable repositories for in-place development: " + "; ".join(warnings))
+            return
+        # Prefer a shared branch name if all repos share one; else first
+        branches = {e["branch"] for e in entries if e.get("branch")}
+        run.feature_branch = next(iter(branches)) if len(branches) == 1 else (entries[0].get("branch") or "HEAD")
+        run.worktree_branch = run.feature_branch
+        publish_log(
+            run_id,
+            f"[Orchestrator] create_feature_branch=OFF — writing in-place on current branch(es) "
+            f"(no PR path): " + ", ".join(f"{e['name']}@{e['branch']}" for e in entries),
+        )
 
     run.workspace_repos = entries
     run.worktree_path = staging
-    run.worktree_branch = branch_name
-    run.feature_branch = branch_name
     await db.commit()
     for e in entries:
-        publish_log(run_id, f"[Orchestrator] {e['name']}: {e['worktree_path']} ({e['branch']} from {e['base_branch']})")
+        publish_log(
+            run_id,
+            f"[Orchestrator] {e['name']}: {e['worktree_path']} "
+            f"({e['branch']}" + (f" from {e['base_branch']}" if e.get("base_branch") and not e.get("inplace") else " inplace") + ")",
+        )
 
     agent = MonolithicDeveloperAgent(run_id)
     resume_sid = await _get_resume_session_id(db, run.id, "monolithic_dev")
@@ -1015,6 +1060,9 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
 async def _do_create_mr(db: AsyncSession, run: PipelineRun, project: Project):
     run_id = str(run.id)
 
+    if not getattr(project, "create_feature_branch", True):
+        await finish_without_pr(db, run, project, "create_feature_branch is off — staying on current branch (no PR)")
+        return
     if not getattr(project, "auto_create_pr", False):
         await finish_without_pr(db, run, project, "auto_create_pr is off on this project")
         return
@@ -2232,6 +2280,22 @@ def _fmt_pr_comment(branch_name: str, base_branch: str, mr_url: str, task_title:
         lines.append(f"• PR URL: {mr_url}")
     lines.append("\nPlease review, merge the PR, then confirm completion in AutoDev.")
     return "\n".join(lines)
+
+
+async def _git_current_branch(project_dir: str) -> str:
+    """Return current branch name, or empty string if detached / not a git repo."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git", "rev-parse", "--abbrev-ref", "HEAD",
+            cwd=project_dir,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await proc.communicate()
+        name = stdout.decode().strip() if proc.returncode == 0 else ""
+        return "" if not name or name == "HEAD" else name
+    except Exception:
+        return ""
 
 
 async def _git_head_sha(project_dir: str) -> str:
