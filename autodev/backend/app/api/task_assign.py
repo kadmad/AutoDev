@@ -20,6 +20,7 @@ from app.models.project import Project
 from app.models.pipeline_run import PipelineRun
 from app.services.redis_service import enqueue_pipeline, publish_pipeline_event, publish_log
 from app.services.zoho_service import mark_task_in_progress
+from app.services.project_concurrency import find_project_ai_blocker, blocker_detail
 from app.services.webhook_auth import require_inbound_auth
 
 router = APIRouter()
@@ -199,6 +200,14 @@ async def _handle_task_assign(
 
     # Use explicit task_title if provided, otherwise derive from description
     title = task_title or _extract_title(description)
+
+    blocker = await find_project_ai_blocker(db, project.id)
+    if blocker:
+        return {
+            "status": "ignored",
+            "run_id": str(blocker.id),
+            "message": blocker_detail(blocker),
+        }
 
     run = PipelineRun(
         project_id=project.id,

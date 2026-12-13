@@ -5,6 +5,9 @@ from app.services.zoho_service import (
 
 
 def test_parse_urls():
+    assert parse_task_url(
+        "https://projects.zoho.com/portal/acme#zp/task-detail/2649374000000092586"
+    ) == {"portal": "acme", "project_id": None, "task_id": "2649374000000092586"}
     assert parse_task_url("https://projects.zoho.in/portal/acme#zp/projects/123/tasks/456") == {
         "portal": "acme", "project_id": "123", "task_id": "456"}
     assert parse_task_url("https://projects.zoho.com/portal/acme#taskdetail/1/2/3")["task_id"] == "3"

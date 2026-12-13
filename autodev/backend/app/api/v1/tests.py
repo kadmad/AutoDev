@@ -20,10 +20,18 @@ from app.models.test_result import TestResult
 from app.schemas.pipeline import (
     TestResultResponse, TestApproveRequest, TestReworkRequest, TestScenariosUpdateRequest,
 )
+from app.agents.orchestrator import next_stage_after_tests, finish_without_pr
 from app.services.redis_service import publish_stage, enqueue_pipeline
+from app.services.project_concurrency import find_project_ai_blocker, blocker_detail
 from app.services.zoho_service import update_task_status
 
 router = APIRouter()
+
+async def _enqueue_if_project_idle(db, run):
+    blocker = await find_project_ai_blocker(db, run.project_id, except_run_id=run.id)
+    if blocker:
+        raise HTTPException(status_code=409, detail=blocker_detail(blocker))
+    enqueue_pipeline(str(run.id), str(run.project_id))
 
 
 async def _get_run(run_id: UUID, user: User, db: AsyncSession) -> PipelineRun:
@@ -114,12 +122,16 @@ async def approve_tests(
     if run.zoho_task_id:
         await _post_zoho_test_report(run, scenarios, passed, failed, pending, db)
 
+    project = await db.get(Project, run.project_id)
+    nxt = next_stage_after_tests(project) if project else "local_ready"
+    if nxt == "local_ready" and project:
+        await finish_without_pr(db, run, project, "tests approved — auto-create PR is off")
+        return {"status": "approved", "next_stage": "local_ready"}
     run.status = "creating_mr"
     run.current_stage = "creating_mr"
     await db.commit()
-
     publish_stage(str(run_id), "creating_mr")
-    enqueue_pipeline(str(run_id), str(run.project_id))
+    await _enqueue_if_project_idle(db, run)
     return {"status": "approved", "next_stage": "creating_mr"}
 
 
@@ -142,12 +154,16 @@ async def skip_tests(
         )
         db.add(skipped_rec)
 
+    project = await db.get(Project, run.project_id)
+    nxt = next_stage_after_tests(project) if project else "local_ready"
+    if nxt == "local_ready" and project:
+        await finish_without_pr(db, run, project, "tests skipped — auto-create PR is off")
+        return {"status": "skipped", "next_stage": "local_ready"}
     run.status = "creating_mr"
     run.current_stage = "creating_mr"
     await db.commit()
-
     publish_stage(str(run_id), "creating_mr")
-    enqueue_pipeline(str(run_id), str(run.project_id))
+    await _enqueue_if_project_idle(db, run)
     return {"status": "skipped", "next_stage": "creating_mr"}
 
 
@@ -168,7 +184,7 @@ async def rework_tests(
     await db.commit()
 
     publish_stage(str(run_id), "developing")
-    enqueue_pipeline(str(run_id), str(run.project_id))
+    await _enqueue_if_project_idle(db, run)
     return {"status": "rework_requested"}
 
 

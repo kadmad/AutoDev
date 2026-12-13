@@ -96,6 +96,7 @@ export interface Project {
   server_port?: number | null
   human_intervention?: boolean
   import_open_tasks?: boolean
+  auto_create_pr?: boolean
   created_at: string
   updated_at: string
 }
@@ -301,6 +302,7 @@ export const pipelineApi = {
   importUrl: (projectId: string, url: string) =>
     api.post<PipelineRun>('/pipelines/import-url', { project_id: projectId, url }),
   start: (runId: string) => api.post<PipelineRun>(`/pipelines/${runId}/start`),
+  createPrs: (runId: string) => api.post<PipelineRun>(`/pipelines/${runId}/create-prs`),
   cancel: (runId: string) => api.post(`/pipelines/${runId}/cancel`),
   resume: (runId: string, fromState?: string) =>
     api.post(`/pipelines/${runId}/resume`, { from_state: fromState || 'planning' }),

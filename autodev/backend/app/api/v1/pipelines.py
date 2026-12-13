@@ -25,6 +25,7 @@ from app.schemas.pipeline import (
     PipelineRunSummary,
 )
 from app.services.zoho_service import fetch_open_tasks, fetch_task, parse_task_url, ZohoImportError, mark_task_in_progress
+from app.services.project_concurrency import find_project_ai_blocker, blocker_detail
 from app.services.redis_service import (
     enqueue_pipeline, set_cancelled, clear_cancelled, kill_registered_processes,
     run_lock_held, queued_run_ids, publish_stage, publish_log, publish_pipeline_event,
@@ -72,6 +73,8 @@ async def trigger_pipeline(
     project = result.scalar_one_or_none()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
+
+    await _ensure_project_ai_idle(db, project.id)
 
     run = PipelineRun(
         project_id=data.project_id,
@@ -244,6 +247,7 @@ async def start_imported_pipeline(
         raise HTTPException(status_code=409, detail="Only imported tasks can be started this way.")
 
     project = await db.get(Project, run.project_id)
+    await _ensure_project_ai_idle(db, run.project_id, except_run_id=run.id)
     # Flip Zoho to In Progress immediately — don't wait for the worker to reach planning
     zoho_note = None
     try:
@@ -270,6 +274,47 @@ async def start_imported_pipeline(
     enqueue_pipeline(str(run.id), str(run.project_id))
     publish_pipeline_event(str(current_user.id), str(run.id), "task_received", "task_received")
     # Attach a non-persisted hint for the UI (response model may ignore unknown fields — fine)
+    return run
+
+
+
+@router.post("/pipelines/{run_id}/create-prs", response_model=PipelineRunSummary)
+async def create_prs_from_local(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Opt-in: open PRs for a run that stopped at local_ready (auto-create PR was off)."""
+    result = await db.execute(
+        select(PipelineRun).join(Project).where(
+            PipelineRun.id == run_id, Project.user_id == current_user.id
+        )
+    )
+    run = result.scalar_one_or_none()
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+    if run.status != "local_ready":
+        raise HTTPException(status_code=409, detail="Only runs waiting at local_ready can create PRs this way.")
+    _ensure_not_running(run)
+    await _ensure_project_ai_idle(db, run.project_id, except_run_id=run.id)
+    if run.workspace_repos:
+        missing = [e["name"] for e in run.workspace_repos if not os.path.isdir(e.get("worktree_path") or "")]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Local worktrees missing for: {', '.join(missing)}. Resume from developing instead.",
+            )
+    elif run.worktree_path and not os.path.isdir(run.worktree_path):
+        raise HTTPException(status_code=400, detail="Local worktree is gone — resume from developing instead.")
+
+    run.status = "creating_mr"
+    run.current_stage = "creating_mr"
+    run.error_message = None
+    await db.commit()
+    await db.refresh(run)
+    await db.refresh(run, attribute_names=["merge_requests"])
+    enqueue_pipeline(str(run.id), str(run.project_id))
+    publish_pipeline_event(str(current_user.id), str(run.id), "creating_mr", "creating_mr")
     return run
 
 
@@ -311,11 +356,16 @@ async def toggle_human_intervention(
             enqueue_pipeline(str(run.id), str(run.project_id))
 
         elif run.status in ("testing", "test_review"):
-            # Transition to creating_mr so orchestrator advances past test gate
-            run.status = "creating_mr"
-            run.current_stage = "creating_mr"
-            await db.commit()
-            enqueue_pipeline(str(run.id), str(run.project_id))
+            from app.agents.orchestrator import next_stage_after_tests, finish_without_pr
+            project = await db.get(Project, run.project_id)
+            nxt = next_stage_after_tests(project) if project else "local_ready"
+            if nxt == "local_ready" and project:
+                await finish_without_pr(db, run, project, "auto mode — auto-create PR is off")
+            else:
+                run.status = "creating_mr"
+                run.current_stage = "creating_mr"
+                await db.commit()
+                enqueue_pipeline(str(run.id), str(run.project_id))
 
     return {"human_intervention": run.human_intervention}
 
@@ -555,6 +605,13 @@ async def _drop_workspace(run: PipelineRun):
         run.workspace_repos = None
 
 
+async def _ensure_project_ai_idle(db: AsyncSession, project_id: UUID, *, except_run_id: UUID | None = None):
+    """409 if another pipeline on this project is mid Claude/agent work."""
+    blocker = await find_project_ai_blocker(db, project_id, except_run_id=except_run_id)
+    if blocker:
+        raise HTTPException(status_code=409, detail=blocker_detail(blocker))
+
+
 def _ensure_not_running(run: PipelineRun):
     """409 if a worker job for this run is queued or executing (prevents duplicate pipelines)."""
     rid = str(run.id)
@@ -651,6 +708,7 @@ async def resume_pipeline(
     run.error_message = None
     await db.commit()
     clear_cancelled(str(run.id))
+    await _ensure_project_ai_idle(db, run.project_id, except_run_id=run.id)
     enqueue_pipeline(str(run.id), str(run.project_id))
     return {"status": "resumed", "from_state": from_state}
 
@@ -696,6 +754,7 @@ async def continue_pipeline(
     run.error_message = None
     await db.commit()
     clear_cancelled(str(run.id))
+    await _ensure_project_ai_idle(db, run.project_id, except_run_id=run.id)
     enqueue_pipeline(str(run.id), str(run.project_id))
     return {"status": "continued", "stage": restore_status}
 

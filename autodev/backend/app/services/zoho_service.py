@@ -622,9 +622,10 @@ def parse_task_url(url: str) -> dict:
     """Extract {portal, project_id, task_id} from a Zoho Projects task URL.
 
     Understands the common shapes:
+      https://projects.zoho.com/portal/acme#zp/task-detail/2649374000000092586
       https://projects.zoho.in/portal/acme#zp/projects/123/tasks/456
       https://projects.zoho.com/portal/acme#taskdetail/<portalid>/<projectid>/<taskid>
-      https://projects.zoho.com/portal/acme#tasks/<taskid>   (task id only)
+      https://projects.zoho.com/portal/acme#tasks/<taskid>
     A bare numeric id is accepted as the task id.
     """
     url = (url or "").strip()
@@ -636,18 +637,30 @@ def parse_task_url(url: str) -> dict:
     m = re.search(r"/portal/([^/#?]+)", url)
     if m:
         out["portal"] = m.group(1)
-    m = re.search(r"taskdetail/(\d+)/(\d+)/(\d+)", url)
+
+    # Newer UI: #zp/task-detail/<taskId>  (hyphenated; task id only)
+    m = re.search(r"#(?:zp/)?task-detail/(\d+)", url, re.IGNORECASE)
+    if m:
+        out["task_id"] = m.group(1)
+        return out
+
+    # Older: #taskdetail/<portalId>/<projectId>/<taskId>
+    m = re.search(r"taskdetail/(\d+)/(\d+)/(\d+)", url, re.IGNORECASE)
     if m:
         out["project_id"], out["task_id"] = m.group(2), m.group(3)
         return out
+
     m = re.search(r"projects/(\d+)/tasks/(\d+)", url)
     if m:
         out["project_id"], out["task_id"] = m.group(1), m.group(2)
         return out
-    m = re.search(r"tasks?/(\d{6,})", url)
+
+    # #zp/tasks/<id> or .../tasks/<id>
+    m = re.search(r"(?:#zp/)?tasks?/(\d{6,})", url, re.IGNORECASE)
     if m:
         out["task_id"] = m.group(1)
         return out
+
     raise ValueError(
         "Could not find a task id in that URL. Open the task in Zoho Projects and copy the address bar URL."
     )

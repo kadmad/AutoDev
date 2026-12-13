@@ -16,7 +16,7 @@ router = APIRouter()
 
 
 # Columns that cannot be NULL — a null in an update payload means "leave unchanged".
-_NOT_NULL_FIELDS = {"name", "base_branch", "human_intervention", "import_open_tasks"}
+_NOT_NULL_FIELDS = {"name", "base_branch", "human_intervention", "import_open_tasks", "auto_create_pr"}
 
 
 # NOTE: static paths must be declared BEFORE "/projects/{project_id}", otherwise

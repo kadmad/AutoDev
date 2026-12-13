@@ -20,6 +20,7 @@ const STAGE_LABELS: Record<string, string> = {
   creating_mr: 'Creating MR',
   pr_open: 'PR Open',
   completed: 'Completed',
+  local_ready: 'Local ready',
 }
 
 // Stage ordering — used to determine which restart options are valid
@@ -37,7 +38,7 @@ const MR_STAGES = ['creating_mr', 'pr_open']
 const ACTIVE_STATUSES = ['task_received', 'planning', 'developing', 'creating_mr']
 // Stages where a human must take action (gate stages)
 const GATE_STATUSES = ['plan_review', 'testing', 'pr_open', 'mr_open']
-const TERMINAL_STATUSES = ['completed', 'failed', 'closed']
+const TERMINAL_STATUSES = ['completed', 'failed', 'closed', 'local_ready']
 
 function parseTokenExhaustion(errorMessage?: string | null): { stage: string; retryHint: string | null } | null {
   if (!errorMessage) return null
@@ -128,6 +129,18 @@ export default function PipelineDetail() {
       }).catch(() => {})
     }
   }, [run?.status, run?.id])
+
+  const [creatingPrs, setCreatingPrs] = useState(false)
+  const handleCreatePrs = async () => {
+    if (!runId) return
+    setCreatingPrs(true)
+    try {
+      await pipelineApi.createPrs(runId)
+      await fetchRun()
+    } finally {
+      setCreatingPrs(false)
+    }
+  }
 
   const handleStart = async () => {
     if (!runId) return
@@ -409,6 +422,27 @@ export default function PipelineDetail() {
           )}
         </div>
       </div>
+
+      
+      {run.status === 'local_ready' && (
+        <div className="rounded-xl border border-teal-200 bg-teal-50 p-4 mb-4 flex items-center justify-between gap-4">
+          <div className="text-sm text-teal-900">
+            <div className="font-medium">Changes are ready locally — no PR was opened</div>
+            <div className="text-xs text-teal-700 mt-0.5">
+              Auto-create PR is off for this project. Review the branch
+              {run.feature_branch ? <> (<code className="font-mono">{run.feature_branch}</code>)</> : null}
+              {' '}and open PRs yourself, or create them from here.
+            </div>
+          </div>
+          <button
+            onClick={handleCreatePrs}
+            disabled={creatingPrs}
+            className="shrink-0 rounded-lg bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+          >
+            {creatingPrs ? 'Starting…' : 'Create PRs now'}
+          </button>
+        </div>
+      )}
 
       {run.status === 'imported' && (
         <div className="rounded-xl border border-violet-200 bg-violet-50 p-4 mb-4 flex items-center justify-between gap-4">

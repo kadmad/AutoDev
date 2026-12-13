@@ -39,6 +39,7 @@ export default function ProjectForm() {
     human_intervention: true,
     workspace_file: '',
     import_open_tasks: false,
+    auto_create_pr: false,
   })
   const [dirMode, setDirMode] = useState<'dirs' | 'workspace'>('dirs')
   const [wsPreview, setWsPreview] = useState<WorkspacePreview | null>(null)
@@ -103,6 +104,7 @@ export default function ProjectForm() {
           human_intervention: p.human_intervention !== false,
           workspace_file: p.workspace_file || '',
           import_open_tasks: p.import_open_tasks === true,
+          auto_create_pr: p.auto_create_pr === true,
         })
         setHadImportOn(p.import_open_tasks === true)
         if (p.zoho_portal_name && p.zoho_project_id) {
@@ -176,6 +178,7 @@ export default function ProjectForm() {
         backend_dir: dirMode === 'workspace' ? '' : form.backend_dir,
         workspace_file: dirMode === 'workspace' ? (form.workspace_file.trim() || null) : null,
         import_open_tasks: form.import_open_tasks,
+        auto_create_pr: form.auto_create_pr,
         pr_checklist: form.pr_checklist.filter(Boolean),
         git_provider: form.git_provider || null,
         repo_full_name: form.repo_full_name || null,
@@ -278,7 +281,7 @@ export default function ProjectForm() {
                 { label: 'Plan Review',     auto: !form.human_intervention },
                 { label: 'Manual Testing',  auto: !form.human_intervention },
                 { label: 'Playwright Tests',auto: false },
-                { label: 'Create PR',       auto: !form.human_intervention },
+                { label: 'Create PR',       auto: form.auto_create_pr },
               ].map((step) => (
                 <span
                   key={step.label}
@@ -330,6 +333,53 @@ export default function ProjectForm() {
               placeholder="Brief description of the project"
             />
           </div>
+        </section>
+
+
+        {/* Auto-create PRs */}
+        <section className="rounded-xl border bg-white p-5">
+          <h2 className="font-semibold mb-1">Pull requests</h2>
+          <p className="text-xs text-gray-500 mb-3">
+            When on, AutoDev commits, pushes, and opens a PR against the project base branch
+            (one PR per changed repo in a workspace). When off, changes stay local for you to review and raise yourself — no further PR steps.
+          </p>
+          <div
+            className={`relative rounded-xl border-2 p-4 cursor-pointer transition-all select-none ${
+              form.auto_create_pr ? 'border-teal-400 bg-teal-50' : 'border-gray-200 bg-gray-50'
+            }`}
+            onClick={() => setForm((prev) => ({ ...prev, auto_create_pr: !prev.auto_create_pr }))}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex-1">
+                <div className="flex items-center gap-2 mb-1">
+                  <span className={`text-sm font-semibold ${form.auto_create_pr ? 'text-teal-800' : 'text-gray-800'}`}>
+                    Auto-create PRs
+                  </span>
+                  <span className={`text-xs rounded-full px-2 py-0.5 font-medium ${
+                    form.auto_create_pr ? 'bg-teal-100 text-teal-700' : 'bg-gray-200 text-gray-600'
+                  }`}>
+                    {form.auto_create_pr ? 'ON' : 'OFF'}
+                  </span>
+                </div>
+                <p className="text-xs text-gray-600 leading-relaxed">
+                  {form.auto_create_pr
+                    ? 'After tests, AutoDev opens PRs to the base branch for each changed repository.'
+                    : 'After tests, the pipeline stops with local branches/worktrees only. Raise PRs yourself when ready.'}
+                </p>
+              </div>
+              <div className={`shrink-0 mt-0.5 w-11 h-6 rounded-full transition-colors relative ${
+                form.auto_create_pr ? 'bg-teal-500' : 'bg-gray-300'
+              }`}>
+                <div className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                  form.auto_create_pr ? 'translate-x-5' : 'translate-x-0.5'
+                }`} />
+              </div>
+            </div>
+          </div>
+          <p className="mt-3 text-xs text-gray-500">
+            Only one AI stage runs at a time per project (planning / developing / …). Other projects can run in parallel.
+            Feature branches are named from the Zoho task number (e.g. <code>autodev/TA1-T24-…</code>) off the base branch.
+          </p>
         </section>
 
         {/* How the code is located */}

@@ -335,6 +335,47 @@ async def _setup_feature_branch(project_dir: str, base_branch: str, branch_name:
         publish_log(run_id, f"[git:{project_dir}] WARNING: checkout -b {branch_name} failed: {err}")
 
 
+def next_stage_after_tests(project: Project) -> str:
+    """Where to go after testing: create PRs only when the project has auto_create_pr on."""
+    return "creating_mr" if getattr(project, "auto_create_pr", False) else "local_ready"
+
+
+async def finish_without_pr(db: AsyncSession, run: PipelineRun, project: Project, reason: str = ""):
+    """Stop after local changes — keep worktrees so the developer can inspect / raise PRs manually."""
+    run_id = str(run.id)
+    publish_log(run_id, "[Orchestrator] Auto-create PR is OFF — leaving changes local (no push / no PR).")
+    if reason:
+        publish_log(run_id, f"[Orchestrator] {reason}")
+    branch = run.worktree_branch or run.feature_branch
+    if run.workspace_repos:
+        for e in run.workspace_repos:
+            publish_log(
+                run_id,
+                f"[Orchestrator] Local: {e['name']} → {e.get('worktree_path')} "
+                f"(branch {e.get('branch')} from {e.get('base_branch')})",
+            )
+    elif run.worktree_path:
+        publish_log(run_id, f"[Orchestrator] Local worktree: {run.worktree_path} (branch {branch})")
+    else:
+        publish_log(run_id, f"[Orchestrator] Changes are on local branch {branch!r} in the project directories.")
+    publish_log(
+        run_id,
+        "[Orchestrator] Review locally, then open PRs yourself against the project's base branch. "
+        "Or use Create PRs on this run if you change your mind.",
+    )
+    await _transition(db, run, "local_ready")
+    await db.commit()
+    publish_stage(run_id, "local_ready")
+    await _update_zoho(
+        db, run, project, "creating_mr",  # ~90% — work done, waiting on human for merge/PR
+        comment=(
+            "✅ AutoDev finished the implementation locally. "
+            "Auto-create PR is off — please review the changes and open the PR yourself.\n"
+            + (f"Branch: `{branch}`" if branch else "")
+        ),
+    )
+
+
 def _is_dual_repo(project: Project) -> bool:
     """True when frontend and backend live in separate git repositories."""
     if project.monolithic_dir:
@@ -432,13 +473,14 @@ async def _do_development(db: AsyncSession, run: PipelineRun, project: Project):
         worktree_path = None
         publish_log(run_id, "[Orchestrator] Dual-repo project — skipping worktree isolation")
     else:
-        worktree_path = await _create_worktree(project_dir, run_id, _dir_base_branch(project, project_dir))
+        worktree_path = await _create_worktree(
+            project_dir, run_id, _dir_base_branch(project, project_dir), branch_name=branch_name,
+        )
 
     if worktree_path:
-        publish_log(run_id, f"[Orchestrator] Worktree created at {worktree_path}")
+        publish_log(run_id, f"[Orchestrator] Worktree created at {worktree_path} on {branch_name}")
         run.worktree_path = worktree_path
-        short_id = run_id.replace("-", "")[:12]
-        run.worktree_branch = f"autodev/{short_id}"
+        run.worktree_branch = branch_name
         await db.commit()
         # Use worktree paths for all agents
         wt_monolithic = _worktree_subdir(project_dir, project.monolithic_dir, worktree_path) if project.monolithic_dir else None
@@ -561,8 +603,13 @@ async def _do_workspace_development(db: AsyncSession, run: PipelineRun, project:
     chosen, how = wsvc.select_affected_repos(plan_content, scan.repos)
     publish_log(run_id, f"[Orchestrator] Affected repositories ({how}): " + ", ".join(r.name for r in chosen))
 
+    branch_name = PRC.make_branch_name(
+        run.zoho_task_id or run_id,
+        run.zoho_task_title or "autodev-task",
+        task_number=run.zoho_task_number or "",
+    )
     staging, entries, warnings = await wsvc.create_workspace_worktrees(
-        run_id, chosen, project.base_branch
+        run_id, chosen, project.base_branch, branch=branch_name,
     )
     for w in warnings:
         publish_log(run_id, f"[Orchestrator] Workspace warning: {w}")
@@ -572,8 +619,8 @@ async def _do_workspace_development(db: AsyncSession, run: PipelineRun, project:
 
     run.workspace_repos = entries
     run.worktree_path = staging
-    run.worktree_branch = wsvc.branch_for(run_id)
-    run.feature_branch = run.worktree_branch
+    run.worktree_branch = branch_name
+    run.feature_branch = branch_name
     await db.commit()
     for e in entries:
         publish_log(run_id, f"[Orchestrator] {e['name']}: {e['worktree_path']} ({e['branch']} from {e['base_branch']})")
@@ -672,15 +719,17 @@ async def _create_workspace_mrs(
                 f"This PR covers: **{e['name']}**.\n"
             ),
         )
-        publish_log(run_id, f"[Orchestrator] PR for {e['name']}: {e['repo_full_name']} ({e['base_branch']}) via {provider}")
+        # Prefer the project's configured base branch for every workspace repo (they share that branch name).
+        target_base = (project.base_branch or e.get("base_branch") or "main").strip()
+        publish_log(run_id, f"[Orchestrator] PR for {e['name']}: {e['repo_full_name']} ({target_base}) via {provider}")
         res = await PRCreatorAgent(run_id).run(
-            base_branch=e["base_branch"], repo_full_name=e["repo_full_name"],
+            base_branch=target_base, repo_full_name=e["repo_full_name"],
             project_dir=e["worktree_path"], **kwargs,
         )
         if not res.success:
             await _fail(db, run, f"{e['name']}: {res.error or 'PR creation failed'}", cleanup=False)
             return None
-        url, mid, actual_base = parse_mr_output(res.output, e["base_branch"])
+        url, mid, actual_base = parse_mr_output(res.output, target_base)
         mr = MergeRequest(
             pipeline_run_id=run.id, gitlab_mr_id=mid, mr_url=url,
             title=f"[AutoDev][{e['name']}] {run.zoho_task_title}",
@@ -876,16 +925,26 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
             browser_status in ("passed", "skipped")
         )
         if playwright_all_passed:
-            publish_log(run_id, "[Orchestrator] Auto-mode: all tests passed — auto-approving, proceeding to create MR")
-            async with AsyncSessionLocal() as mr_db:
-                mr_run = await _get_run(mr_db, run_id)
-                if mr_run:
-                    await _transition(mr_db, mr_run, "creating_mr")
-                    await mr_db.commit()
-            publish_stage(run_id, "creating_mr")
-            # Re-fetch run so _orchestrate fall-through sees "creating_mr"
-            run.status = "creating_mr"
-            run.current_stage = "creating_mr"
+            nxt = next_stage_after_tests(project)
+            if nxt == "local_ready":
+                publish_log(run_id, "[Orchestrator] Auto-mode: tests passed — stopping locally (auto-create PR off)")
+                async with AsyncSessionLocal() as mr_db:
+                    mr_run = await _get_run(mr_db, run_id)
+                    proj = await _get_project(mr_db, str(project.id))
+                    if mr_run and proj:
+                        await finish_without_pr(mr_db, mr_run, proj)
+                run.status = "local_ready"
+                run.current_stage = "local_ready"
+            else:
+                publish_log(run_id, "[Orchestrator] Auto-mode: all tests passed — auto-approving, proceeding to create MR")
+                async with AsyncSessionLocal() as mr_db:
+                    mr_run = await _get_run(mr_db, run_id)
+                    if mr_run:
+                        await _transition(mr_db, mr_run, "creating_mr")
+                        await mr_db.commit()
+                publish_stage(run_id, "creating_mr")
+                run.status = "creating_mr"
+                run.current_stage = "creating_mr"
         else:
             publish_log(run_id, "[Orchestrator] Auto-mode: playwright tests FAILED — pausing for human review")
             publish_stage(run_id, "testing")
@@ -897,6 +956,10 @@ async def _do_testing(db: AsyncSession, run: PipelineRun, project: Project):
 
 async def _do_create_mr(db: AsyncSession, run: PipelineRun, project: Project):
     run_id = str(run.id)
+
+    if not getattr(project, "auto_create_pr", False):
+        await finish_without_pr(db, run, project, "auto_create_pr is off on this project")
+        return
 
     # Kill any test server that was kept alive during manual testing
     if project.server_port and project.server_start_command:
@@ -1424,12 +1487,17 @@ def _parse_api_scenarios_from_plan(plan_content: str) -> list[dict]:
     return scenarios
 
 
-async def _create_worktree(project_dir: str, run_id: str, base_branch: str | None = None) -> str | None:
+async def _create_worktree(
+    project_dir: str,
+    run_id: str,
+    base_branch: str | None = None,
+    branch_name: str | None = None,
+) -> str | None:
     """
     Create an isolated git worktree for this pipeline run.
 
     Layout:  <project_dir>/.autodev_worktrees/pipeline-<run_id>/
-    Branch:  autodev/<run_id_short>
+    Branch:  task-number based when provided (e.g. autodev/TA1-T24-slug), else autodev/<run_id_short>
     Start point: the project's base branch (local branch, else origin/<base>), falling back to
     HEAD only if neither exists — so the resulting PR contains just this run's changes rather than
     whatever feature branch happens to be checked out in the main working copy.
@@ -1438,7 +1506,7 @@ async def _create_worktree(project_dir: str, run_id: str, base_branch: str | Non
     git repo or worktree creation fails (caller falls back to project_dir).
     """
     short_id = run_id.replace("-", "")[:12]
-    branch = f"autodev/{short_id}"
+    branch = branch_name or f"autodev/{short_id}"
     worktree_path = os.path.join(project_dir, ".autodev_worktrees", f"pipeline-{short_id}")
 
     async def _git(*args):

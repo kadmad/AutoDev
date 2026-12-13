@@ -328,7 +328,16 @@ def staging_dir_for(run_id: str) -> str:
     return os.path.join(base, run_id.replace("-", "")[:12])
 
 
-def branch_for(run_id: str) -> str:
+def branch_for(run_id: str, task_number: str = "", task_title: str = "", task_id: str = "") -> str:
+    """Feature branch name. Prefer Zoho task number — only one AI run per project at a time."""
+    import re
+    if task_number:
+        safe_num = re.sub(r"[^a-zA-Z0-9\-_]", "-", task_number).strip("-")
+        slug = re.sub(r"[^a-zA-Z0-9]+", "-", (task_title or "").lower())[:40].strip("-")
+        return f"autodev/{safe_num}-{slug}" if slug else f"autodev/{safe_num}"
+    if task_id:
+        safe_id = re.sub(r"[^a-zA-Z0-9\-_.]", "-", task_id)
+        return f"autodev/{safe_id}"
     return f"autodev/{run_id.replace('-', '')[:12]}"
 
 
@@ -348,6 +357,7 @@ async def create_workspace_worktrees(
     run_id: str,
     repos: Iterable[WorkspaceRepo],
     preferred_base: Optional[str],
+    branch: Optional[str] = None,
 ) -> tuple[str, list[dict], list[str]]:
     """Create `<staging>/<repo-name>` worktrees on a fresh branch for each repo.
 
@@ -356,7 +366,7 @@ async def create_workspace_worktrees(
      remote_url, head_before}
     """
     staging = staging_dir_for(run_id)
-    branch = branch_for(run_id)
+    branch = branch or branch_for(run_id)
     os.makedirs(staging, exist_ok=True)
     entries: list[dict] = []
     warnings: list[str] = []

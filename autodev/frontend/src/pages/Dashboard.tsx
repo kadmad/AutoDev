@@ -68,6 +68,7 @@ function MiniStageTrack({ status }: { status: string }) {
           : status === 'creating_mr' ? 'Creating PR…'
           : status === 'task_received' ? 'Starting…'
           : status === 'imported' ? 'Imported — not started'
+          : status === 'local_ready' ? 'Local ready (no PR)'
           : status}
       </span>
     </div>

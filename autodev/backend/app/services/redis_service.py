@@ -177,3 +177,13 @@ def publish_pipeline_event(user_id: str, run_id: str, status: str, stage: str):
 
 def get_redis():
     return redis_client
+
+
+# ── Per-project AI concurrency ───────────────────────────────────────────────
+# Only one Claude/agent-driven stage may run at a time *per project*. Human gates
+# (plan_review, testing waiting for you, pr_open, local_ready, …) do NOT block
+# starting another pipeline on the same project. Other projects are independent.
+
+AI_BUSY_STATUSES = ("task_received", "planning", "developing", "creating_mr")
+# testing uses Claude for Playwright while the worker lock is held; once the job
+# exits and leaves status=testing for human review, the project is free again.

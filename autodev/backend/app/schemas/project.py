@@ -33,6 +33,7 @@ class ProjectCreate(BaseModel):
     server_port: Optional[int] = None
     human_intervention: Optional[bool] = True
     import_open_tasks: bool = False
+    auto_create_pr: bool = False
 
 
 class ProjectUpdate(BaseModel):
@@ -63,6 +64,7 @@ class ProjectUpdate(BaseModel):
     server_port: Optional[int] = None
     human_intervention: Optional[bool] = None
     import_open_tasks: Optional[bool] = None
+    auto_create_pr: Optional[bool] = None
 
 
 class ProjectResponse(BaseModel):
@@ -94,6 +96,7 @@ class ProjectResponse(BaseModel):
     server_port: Optional[int]
     human_intervention: bool = True
     import_open_tasks: bool = False
+    auto_create_pr: bool = False
     created_at: datetime
     updated_at: datetime
 

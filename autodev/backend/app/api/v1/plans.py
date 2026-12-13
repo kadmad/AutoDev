@@ -12,9 +12,16 @@ from app.models.pipeline_run import PipelineRun
 from app.models.plan import Plan
 from app.schemas.pipeline import PlanResponse, PlanApproveRequest, PlanReplanRequest, PlanRefineRequest
 from app.services.redis_service import publish_stage, enqueue_pipeline
+from app.services.project_concurrency import find_project_ai_blocker, blocker_detail
 from app.services.claude_service import run_claude
 
 router = APIRouter()
+
+async def _enqueue_if_project_idle(db, run):
+    blocker = await find_project_ai_blocker(db, run.project_id, except_run_id=run.id)
+    if blocker:
+        raise HTTPException(status_code=409, detail=blocker_detail(blocker))
+    enqueue_pipeline(str(run.id), str(run.project_id))
 
 
 async def _get_run(run_id: UUID, user: User, db: AsyncSession) -> PipelineRun:
@@ -82,7 +89,7 @@ async def approve_plan(
     await db.refresh(plan)
 
     publish_stage(str(run_id), "developing")
-    enqueue_pipeline(str(run_id), str(run.project_id))  # re-enqueue rq job
+    await _enqueue_if_project_idle(db, run)  # re-enqueue rq job
 
     return plan
 
@@ -122,7 +129,7 @@ async def replan(
     await db.refresh(new_plan)
 
     publish_stage(str(run_id), "planning")
-    enqueue_pipeline(str(run_id), str(run.project_id))  # re-enqueue rq job
+    await _enqueue_if_project_idle(db, run)  # re-enqueue rq job
 
     return new_plan
 

@@ -44,6 +44,9 @@ class Project(Base):
     # True: right after the project is created, import the developer's open Zoho tasks (as 'imported',
     # never started automatically). False (manual): nothing is fetched; add tasks by URL or webhook.
     import_open_tasks: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # When True, after tests AutoDev commits/pushes and opens PRs against base_branch (per repo for workspaces).
+    # When False, changes stay in local worktrees/branches for you to review and raise PRs yourself.
+    auto_create_pr: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
